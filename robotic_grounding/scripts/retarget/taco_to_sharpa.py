@@ -20,6 +20,7 @@ import numpy as np
 import torch
 import trimesh
 import viser
+from robotic_grounding.device import resolve_device
 from robotic_grounding.retarget import HUMAN_MOTION_DATA_DIR, MESHES_DIR
 from robotic_grounding.retarget.data_logger import (
     ManoSharpaData,
@@ -102,7 +103,7 @@ def parse_args() -> argparse.Namespace:
         default=TACO_OBJECT_MODEL_DIR,
         help="Directory with {id}_cm.obj meshes for visualization.",
     )
-    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--visualize", action="store_true", default=False)
     parser.add_argument("--save", action="store_true", default=False)
     parser.add_argument("--mano_to_robot_scale", type=float, default=1.2)
@@ -112,7 +113,7 @@ def parse_args() -> argparse.Namespace:
 
 def main(args: argparse.Namespace) -> None:
     """Read loaded TACO Parquet, run IK per frame, save retargeted Parquet."""
-    device = torch.device(args.device)
+    device = resolve_device(args.device)
 
     if args.visualize:
         viser_server = viser.ViserServer()

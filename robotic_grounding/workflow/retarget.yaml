@@ -200,11 +200,12 @@ workflow:
           for i in $(seq 0 $((SHARDS-1))); do
             (
               export CUDA_VISIBLE_DEVICES=$i
+              export ZE_AFFINITY_MASK=$i
               eval python scripts/retarget/run_retarget.py \
                 --dataset {{dataset}} \
                 --input_dir ${LOADED_DIR} \
                 --output_dir ${PROCESSED_DIR} \
-                --device cuda:0 \
+                --device auto \
                 --save ${FILTER_ARGS} \
                 --shard_id $i --num_shards ${SHARDS}
             ) &

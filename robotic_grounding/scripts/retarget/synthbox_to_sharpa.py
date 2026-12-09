@@ -22,6 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from robotic_grounding.device import resolve_device
 from robotic_grounding.retarget import HUMAN_MOTION_DATA_DIR
 from robotic_grounding.retarget.data_logger import (
     ManoSharpaData,
@@ -56,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--input_dir", type=Path, default=DEFAULT_INPUT_DIR)
     parser.add_argument("--output_dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--save", action="store_true", default=False)
     parser.add_argument("--mano_to_robot_scale", type=float, default=1.0)
     add_sequence_filter_args(parser)
@@ -65,7 +66,7 @@ def parse_args() -> argparse.Namespace:
 
 def main(args: argparse.Namespace) -> None:
     """Read loaded synthbox Parquet, run IK per frame, save retargeted Parquet."""
-    device = torch.device(args.device)
+    device = resolve_device(args.device)
 
     if args.save:
         args.output_dir.mkdir(parents=True, exist_ok=True)

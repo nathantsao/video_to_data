@@ -500,7 +500,7 @@ def stage_processed(args: argparse.Namespace, ds: str, dry: bool) -> None:
             "--output_dir",
             p["processed"],
             "--device",
-            "cuda:0",
+            "auto",
             "--save",
         ]
         + _retarget_filter_flags(args)

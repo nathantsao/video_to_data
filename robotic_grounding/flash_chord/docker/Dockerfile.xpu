@@ -1,18 +1,8 @@
 # syntax=docker/dockerfile:1.7
 #
-# Intel XPU image for flash_chord. Mirrors the CUDA image in Dockerfile, with
-# these differences:
-#   - Python 3.12 (jax[oneapi] requires >= 3.12; flash_chord allows 3.11-3.12).
-#   - warp-lang is the Intel SYCL fork (intel-1.18, warp-sycl.so) instead of
-#     PyPI warp-lang==1.14.0 (CUDA). It is built from source with icpx.
-#   - JAX runs on the oneAPI PJRT plugin (jax[oneapi]==0.12.1) with flax 0.12.12.
-#     flax 0.12.7 does not import on this JAX (needs hijax.HiPrimitive).
-#   - onnxruntime-gpu and jax[cuda13] are dropped (CUDA-only).
-#
-# Dependencies are listed explicitly rather than taken from uv.lock, because
-# pyproject.xpu.toml pins the XPU set (Newton 1.8.0). 
-# Keep the XPU pins in sync with pyproject.xpu.toml when bumping.
-# pyproject.toml + uv.lock pin the JAX/CUDA set (Newton 1.2.0).
+# Intel XPU image for flash_chord: Python 3.12, native Torch XPU learners,
+# and the Intel SYCL Warp fork built from source with icpx.
+# Dependencies and package sources come from pyproject.xpu.toml.
 #
 # Build (from the flash_chord directory, pass the warp fork as a named context):
 #   docker build -f docker/Dockerfile.xpu \
@@ -24,6 +14,9 @@
 #     --group-add "$(getent group render | cut -d: -f3)" flash_chord:xpu
 #
 ARG UBUNTU_TAG=24.04
+ARG UV_TAG=0.11.21
+
+FROM ghcr.io/astral-sh/uv:${UV_TAG} AS uvbin
 
 #####################################################################
 # base: Intel GPU runtime, oneAPI DPC++ compiler, Python 3.12 venv
@@ -31,6 +24,8 @@ ARG UBUNTU_TAG=24.04
 FROM ubuntu:${UBUNTU_TAG} AS base
 
 ENV DEBIAN_FRONTEND=noninteractive
+
+COPY --from=uvbin /uv /uvx /bin/
 
 # OpenGL / EGL / X11 client libs (headless GUI), fonts, tooling.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -95,35 +90,15 @@ RUN python -c "import site, pathlib; pathlib.Path(site.getsitepackages()[0], 'zz
 #####################################################################
 FROM warp AS deps
 
-WORKDIR /workspace
-# Installed without warp-lang; the fork is the only warp (removed below).
-RUN pip install \
-        "coacd==1.0.11" \
-        "hydra-core==1.3.2" \
-        "imageio-ffmpeg==0.6.0" \
-        "imgui-bundle==1.92.801" \
-        "mujoco==3.17.0" \
-        "mujoco-warp==3.17.0" \
-        "newton==1.8.0" \
-        "numpy==2.4.6" \
-        "omegaconf==2.3.1" \
-        "pillow==12.2.0" \
-        "pyarrow==24.0.0" \
-        "pyglet==2.1.14" \
-        "scipy==1.18.0" \
-        "trimesh==4.12.2" \
-        "usd-core==26.5" \
-        "viser==1.0.30" \
-        "pytest>=8.0" \
-        "distrax==0.1.9" \
-        "flax==0.12.12" \
-        "jax[oneapi]==0.12.1" \
-        "optax==0.2.8" \
-        "safetensors==0.8.0" \
-        "wandb==0.22.2" \
-    && pip uninstall -y warp-lang \
-    && python -c "import warp as wp, sys; assert wp.__file__.startswith('/opt/warp-src'), wp.__file__; print('warp', wp.config.version, 'from', wp.__file__)" \
-    && python -c "import jax, flax, optax, distrax; print('jax', jax.__version__)"
+WORKDIR /opt/flash-chord-xpu
+COPY pyproject.xpu.toml ./pyproject.toml
+ARG TORCH_SPEC=torch==2.15.0
+RUN --mount=type=cache,target=/root/.cache/uv \
+    sed -i "/^dependencies = \[/a \    \"${TORCH_SPEC}\"," pyproject.toml \
+    && uv sync --active --python /usr/bin/python3.12 --extra dev --no-install-project \
+    && uv pip uninstall --python "${VIRTUAL_ENV}/bin/python" warp-lang \
+    && python -c "import warp as wp; assert wp.__file__.startswith('/opt/warp-src'), wp.__file__" \
+    && python -c "import torch; from rsl_rl.runners import OnPolicyRunner; assert '+xpu' in torch.__version__"
 
 #####################################################################
 # dev: source baked at /workspace (bind-mount the repo there to override it
@@ -133,10 +108,7 @@ FROM deps AS dev
 
 WORKDIR /workspace
 COPY . /workspace
-RUN pip install --no-deps -e /workspace \
+RUN uv pip install --python "${VIRTUAL_ENV}/bin/python" --no-deps -e /workspace \
     && python -c "import hydra, omegaconf; assert hydra.__version__ == '1.3.2'"
 ENV PYTHONPATH=/workspace/src
-# JAX's oneAPI PJRT plugin needs the venv lib dir first on LD_LIBRARY_PATH;
-# without it the plugin silently falls back to CPU.
-ENV LD_LIBRARY_PATH=/opt/venv/lib
 CMD ["bash"]

@@ -14,6 +14,7 @@ import numpy as np
 import torch
 import trimesh
 import viser
+from robotic_grounding.device import resolve_device
 from robotic_grounding.motion_schema import MotionData, save_motion_parquet
 from robotic_grounding.retarget import G1_URDF_DIR, HUMAN_MOTION_DATA_DIR
 from robotic_grounding.retarget.ground_alignment import (
@@ -350,7 +351,7 @@ def main() -> None:
     base_q_size = 7
     robot_joint_position_names = _get_robot_joint_position_names(kin, base_q_size)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device()
     soma = SOMA(
         data_root=args.soma_data_root,
         identity_model_type=args.identity_model_type,

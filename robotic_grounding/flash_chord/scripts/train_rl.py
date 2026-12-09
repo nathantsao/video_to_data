@@ -24,9 +24,7 @@ from flash_chord.training.checkpoint_metadata import (
     policy_schema,
     resolved_reference_config,
 )
-from flash_chord.training.environment import WarpRLEnv
 from flash_chord.training.ppo.config import TrainingConfig
-from flash_chord.training.ppo.runner import WandbLogger, metric_definitions, run_training
 from flash_chord.training.progress import ConsoleTrainingProgress
 
 os.environ["TZ"] = "PST8PDT,M3.2.0,M11.1.0"
@@ -36,6 +34,13 @@ time.tzset()
 @hydra.main(version_base="1.3", config_path="../src/flash_chord/configs", config_name="train")
 def main(cfg: DictConfig) -> None:
     """Compose the experiment and run PPO; all experiment settings are Hydra overrides."""
+    if str(cfg.training.device).startswith("sycl:"):
+        from flash_chord.training.ppo_xpu.runner import WandbLogger, metric_definitions, run_training
+        from flash_chord.training.torch_environment import WarpTorchRLEnv as WarpRLEnv
+    else:
+        from flash_chord.training.environment import WarpRLEnv
+        from flash_chord.training.ppo.runner import WandbLogger, metric_definitions, run_training
+
     env_config = instantiate_typed(cfg.env, RLEnvConfig)
     embodiment = instantiate_typed(cfg.embodiment, Embodiment)
     collision = instantiate_typed(cfg.collision, CollisionPolicy)

@@ -38,6 +38,7 @@ import numpy as np
 import torch
 import trimesh
 import viser
+from robotic_grounding.device import resolve_device
 from robotic_grounding.retarget.params import SOMA_JOINTS_ORDER
 from robotic_grounding.retarget.read_soma import SOMA
 from robotic_grounding.retarget.robot_config import load_robot_config
@@ -308,7 +309,7 @@ def main() -> int:
 
     print()
     print("[probe] running SOMA.load_motion ...")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device()
     soma = SOMA(
         data_root=args.soma_data_root,
         identity_model_type=args.identity_model_type,

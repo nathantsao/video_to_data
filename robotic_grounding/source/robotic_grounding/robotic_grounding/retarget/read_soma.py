@@ -36,6 +36,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation as R
 
+from robotic_grounding.device import resolve_device
 from robotic_grounding.retarget import BODY_MODELS_DIR
 
 # ---------------------------------------------------------------------------
@@ -277,7 +278,7 @@ class SOMA:
                 package will populate this directory on first use if empty.
             identity_model_type: SOMA identity model. ``mhr`` is the default
                 used by the exporter referenced by this codebase.
-            device: Torch device. Defaults to CUDA when available.
+            device: Torch device. Defaults to CUDA, then XPU, then CPU.
         """
         try:
             from soma import SOMALayer  # noqa: PLC0415  (lazy: heavy optional dep)
@@ -287,11 +288,7 @@ class SOMA:
                 "`pip install py-soma-x` (already added to the retarget Docker image)."
             ) from exc
 
-        self.device = (
-            device
-            if device is not None
-            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        )
+        self.device = device if device is not None else resolve_device()
         self.identity_model_type = identity_model_type
         self.data_root = _resolve_data_root(data_root, identity_model_type)
         # py-soma-x >= 0.2 defaults ``enable_procedural_transforms=True``, which
