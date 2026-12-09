@@ -13,3 +13,12 @@ Datagen_Checkpoints/
 
 # Local reconstruction-to-GR00T runs and active-run pointer
 .e2e/
+
+# Local virtual environment
+.venv
+__pycache__
+*.pyc
+
+# Third party dependencies
+thirdparty/
+

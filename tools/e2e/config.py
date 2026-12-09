@@ -184,6 +184,7 @@ def build_config(
         "run_root": str(host_run_root),
         "inputs": {},
         "runtime": {
+            "backend": "cuda",
             "gpu": 0,
             "image_version": "latest",
             "container_name": _default_container_name("latest", 0),
@@ -246,6 +247,8 @@ def validate_config_data(data: Mapping[str, Any]) -> None:
     runtime = data["runtime"]
     if not isinstance(runtime, Mapping):
         raise ConfigError("runtime must be an object")
+    if runtime.get("backend", "cuda") not in {"cuda", "xpu"}:
+        raise ConfigError("runtime backend must be cuda or xpu")
     if not str(runtime.get("image_version", "")).strip():
         raise ConfigError("runtime image version cannot be empty")
     if int(runtime.get("gpu", -1)) < 0:

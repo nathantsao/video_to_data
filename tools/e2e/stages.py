@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -46,7 +47,27 @@ def _container_command(
     *,
     label: str,
     workdir: str = "/workspace/video_to_data/robotic_grounding",
+    xpu_image: str | None = None,
 ) -> Command:
+    if config.runtime.get("backend", "cuda") == "xpu":
+        prefix: list[str | Path] = [
+            "docker", "run", "--rm", "--device", "/dev/dri", "--ipc=host",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-e", "HOME=/tmp", "-e", "MUJOCO_GL=egl",
+            "-e", "PYOPENGL_PLATFORM=egl",
+            "-e", f"ZE_AFFINITY_MASK={config.runtime['gpu']}",
+            "-v", f"{REPO_ROOT}:/workspace/video_to_data",
+            "-v", f"{config.run_root}:/workspace/e2e",
+        ]
+        for group_id in os.getgroups():
+            prefix.extend(("--group-add", str(group_id)))
+        if config.has_input("mano_dir"):
+            prefix.extend(("-v", f"{config.input_path('mano_dir')}:/workspace/mano:ro"))
+        prefix.extend((
+            "--workdir", workdir, "--entrypoint", "/usr/bin/env",
+            xpu_image or f"robotic-grounding-xpu:{config.runtime['image_version']}",
+        ))
+        return _command((*prefix, *argv), cwd=ROBOTIC_ROOT, label=label)
     prefix: list[str | Path] = [
         WORKFLOW_RUNNER,
         "e2e-run",
@@ -185,12 +206,67 @@ def setup_stages(
         description="build and start the reusable Isaac Lab container",
     )
     if skip_reconstruction:
+        if config.runtime.get("backend", "cuda") == "xpu":
+            return [_xpu_setup_stage(config)]
         return [loader, robotic_grounding]
+    if config.runtime.get("backend", "cuda") == "xpu":
+        reconstruction_host = Stage(
+            reconstruction_host.name,
+            tuple(
+                _command(command.argv, cwd=command.cwd, label=command.label,
+                         env={"V2D_DEVICE": "xpu", "V2D_DEVICE_INDEX": str(config.runtime["gpu"])})
+                for command in reconstruction_host.commands
+            ),
+            inputs=reconstruction_host.inputs,
+            description=reconstruction_host.description,
+        )
+        return [reconstruction_host, _xpu_setup_stage(config)]
     return [reconstruction_host, loader, robotic_grounding]
+
+
+def _xpu_setup_stage(config: E2EConfig) -> Stage:
+    proxy_args = []
+    for name in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    ):
+        if os.environ.get(name):
+            proxy_args.extend(("--build-arg", name))
+    return Stage(
+        "setup.robotic-grounding-xpu",
+        (
+         _command(("bash", "scripts/install_ego_reconstruction_packages.sh"),
+                  cwd=RECONSTRUCTION_ROOT, label="install reconstruction host wrappers"),
+         _command((sys.executable, "-m", "v2d.docker.build_base"),
+                  cwd=RECONSTRUCTION_ROOT, label="build the shared XPU base image",
+                  env={"V2D_DEVICE": "xpu"}),
+         _command(
+            ("docker", "build", *proxy_args, "-f", ROBOTIC_ROOT / "workflow/Dockerfile.xpu",
+             "-t", f"robotic-grounding-xpu:{config.runtime['image_version']}",
+             RECONSTRUCTION_ROOT / "modules"),
+            cwd=REPO_ROOT, label="build the offline XPU loader and retarget image",
+        ),),
+        description="build offline XPU retargeting on the shared v2d_base:xpu image",
+    )
 
 
 def doctor_stages(config: E2EConfig) -> list[Stage]:
     """Build preflight stages that validate the configured E2E runtimes."""
+    if config.runtime.get("backend", "cuda") == "xpu":
+        return [Stage(
+            "doctor",
+            (
+                _command(("git", "lfs", "fsck"), cwd=REPO_ROOT, label="verify Git LFS objects"),
+                _command(("xpu-smi", "discovery"), cwd=REPO_ROOT, label="verify Intel GPUs"),
+                _container_command(config, ("python", "-c",
+                    "import torch, pink, pinocchio, pxr; "
+                    "assert torch.xpu.is_available(), 'XPU unavailable'; "
+                    "print(torch.ones(1, device='xpu').cpu())"),
+                    label="verify offline XPU runtime and device access"),
+            ),
+            inputs=(config.input_path("mano_dir"),),
+            description="validate the offline XPU reconstruction/retarget runtime",
+        )]
     groot = config.input_path("isaac_groot_dir")
     checks = (
         _command(("git", "lfs", "fsck"), cwd=REPO_ROOT, label="verify Git LFS objects"),
@@ -257,10 +333,14 @@ def reconstruct_stages(config: E2EConfig) -> list[Stage]:
     argv.append("--export_threejs_result")
     if bool(parameters.get("dev", False)):
         argv.append("--dev")
+    if config.runtime.get("backend", "cuda") == "xpu":
+        argv.extend(("--device", "xpu", "--device_index", str(config.runtime["gpu"])))
     command = _command(
         argv,
         cwd=RECONSTRUCTION_ROOT,
         label="reconstruct the egocentric video",
+        env={"V2D_DEVICE": "xpu", "V2D_DEVICE_INDEX": str(config.runtime["gpu"])}
+        if config.runtime.get("backend", "cuda") == "xpu" else None,
     )
     return [
         Stage(
@@ -407,6 +487,21 @@ def retarget_stages(config: E2EConfig, embodiment: str) -> list[Stage]:
             description="prepare and load the ego reconstruction dataset",
         )
         commands.append(prepare)
+        if config.runtime.get("backend", "cuda") == "xpu":
+            commands[-1] = Stage(
+                prepare.name,
+                (prepare.commands[0], _container_command(config, (
+                    *_container_env(config),
+                    "python", "-m", "v2d.task_library_loader.lib.run_loader",
+                    "--dataset", "ego_recon", "--output_dir", loaded_container,
+                    "--mano_model_dir", config.container_path("mano_dir"),
+                    "--dataset_root", bundle_container, "--result_subpath", ".",
+                    "--no_ground_align", "--sequence_name", sequence,
+                    "--object_name", sequence, "--sequence_id", sequence,
+                    "--device", "xpu:0", "--save",
+                ), label="load MANO and object data on XPU")),
+                inputs=prepare.inputs, outputs=prepare.outputs, description=prepare.description,
+            )
     if "floating" in selected:
         inner = _container_env(config)
         floating_support_container = (
@@ -430,6 +525,7 @@ def retarget_stages(config: E2EConfig, embodiment: str) -> list[Stage]:
                         processed_container,
                         "--sequence_id",
                         sequence,
+                        *(["--device", "xpu:0"] if config.runtime.get("backend", "cuda") == "xpu" else []),
                         "--save",
                     ),
                     label="retarget to floating-hand Sharpa",
@@ -520,6 +616,8 @@ def retarget_stages(config: E2EConfig, embodiment: str) -> list[Stage]:
             "--save",
             "--video",
         ]
+        if config.runtime.get("backend", "cuda") == "xpu":
+            vega_args.extend(("--device", "xpu:0"))
         commands.append(
             Stage(
                 "retarget.vega",
@@ -593,6 +691,29 @@ def simulate_stages(config: E2EConfig, embodiment: str) -> list[Stage]:
             ),
             label=f"run the {name} Isaac Lab smoke",
         )
+        if config.runtime.get("backend", "cuda") == "xpu":
+            flash_root = "/workspace/video_to_data/robotic_grounding/flash_chord"
+            command = _container_command(
+                config,
+                (
+                    *_container_env(config),
+                    f"PYTHONPATH={flash_root}/src",
+                    "python",
+                    "scripts/debug/replay.py",
+                    "device=sycl:0",
+                    f"task.parquet='{config.container_path('human_motion_data') / motion}'",
+                    f"embodiment={'sharpa_hands' if name == 'floating' else 'dexmate_sharpa'}",
+                    *(() if name == "floating" else ("action=residual_joint_position", "collision=manipulation")),
+                    "task.motion_speed=0.5",
+                    "scene.world_count=1",
+                    "viewer.backend=none",
+                    "viewer.num_frames=2",
+                    "viewer.realtime=false",
+                ),
+                label=f"run the {name} FlashCHORD smoke on XPU",
+                workdir=flash_root,
+                xpu_image=f"flash_chord-xpu:{config.runtime['image_version']}",
+            )
         stages.append(
             Stage(
                 f"simulate.{name}",
@@ -661,6 +782,37 @@ def train_expert_stages(
             ),
             label=f"train the {name} source expert",
         )
+        if config.runtime.get("backend", "cuda") == "xpu":
+            flash_root = "/workspace/video_to_data/robotic_grounding/flash_chord"
+            command = _container_command(
+                config,
+                (
+                    *_container_env(config),
+                    f"PYTHONPATH={flash_root}/src",
+                    "python",
+                    "scripts/train_rl.py",
+                    "training.device=sycl:0",
+                    f"task.parquet='{config.container_path('human_motion_data') / motion}'",
+                    f"scene.world_count={num_envs}",
+                    f"training.max_iterations={max_iterations}",
+                    f"output_dir='{output_container}'",
+                    "logging.mode=offline",
+                    f"logging.run_name={config.workflow['sequence_id']}_{name}_e2e",
+                    *(() if name == "floating" else (
+                        "embodiment=dexmate_sharpa",
+                        "action=residual_joint_position",
+                        "observation=articulated_arm",
+                        "collision=manipulation",
+                        "collision.robot_support_collision=true",
+                        "sim.fps=20",
+                        "sim.substeps=10",
+                    )),
+                    f"hydra.run.dir={output_container}/hydra/${{now:%Y-%m-%d_%H-%M-%S}}",
+                ),
+                label=f"train the {name} FlashCHORD PPO expert on XPU",
+                workdir=flash_root,
+                xpu_image=f"flash_chord-xpu:{config.runtime['image_version']}",
+            )
         stages.append(
             Stage(
                 f"train-expert.{name}",

@@ -78,6 +78,88 @@ class Fixture(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def test_xpu_backend_commands(self) -> None:
+        config = update_stage_config(
+            self.make_ready_config("xpu"), "runtime", {},
+            runtime={"backend": "xpu", "gpu": 2},
+        )
+        setup = setup_stages(config)
+        self.assertEqual(len(setup), 2)
+        self.assertEqual(setup[0].commands[1].env["V2D_DEVICE"], "xpu")
+        self.assertIn("Dockerfile.xpu", " ".join(setup[1].commands[-1].argv))
+        reconstruction = reconstruct_stages(config)[0].commands[0]
+        self.assertEqual(reconstruction.argv[-4:], ("--device", "xpu", "--device_index", "2"))
+        self.assertEqual(reconstruction.env["V2D_DEVICE"], "xpu")
+        for stage in retarget_stages(config, "both"):
+            for command in stage.commands:
+                self.assertNotIn("--gpus", command.argv)
+                self.assertNotIn("--runtime=nvidia", command.argv)
+                if command.argv[0] == "docker":
+                    self.assertIn("ZE_AFFINITY_MASK=2", command.argv)
+                    self.assertIn("robotic-grounding-xpu:latest", command.argv)
+        prepare = retarget_stages(config, "vega")[0].commands[1]
+        self.assertIn("xpu:0", prepare.argv)
+        self.assertNotIn("--human_motion_data_dir", prepare.argv)
+        doctor = doctor_stages(config)[0]
+        self.assertFalse(any("nvidia-smi" in command.argv for command in doctor.commands))
+        self.assertTrue(any("xpu-smi" in command.argv for command in doctor.commands))
+
+    def test_xpu_setup_proxy_build_args(self) -> None:
+        config = update_stage_config(
+            self.make_ready_config("xpu-proxy"), "runtime", {},
+            runtime={"backend": "xpu"},
+        )
+        names = (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        )
+        environments = ({}, {name: "" for name in names},
+                        {name: f"proxy-value-{name}" for name in names},
+                        {"HTTPS_PROXY": "proxy-secret", "HTTP_PROXY": ""})
+        for environment in environments:
+            with self.subTest(environment=tuple(environment)):
+                with mock.patch.dict("os.environ", environment, clear=True):
+                    args = setup_stages(config)[-1].commands[-1].argv
+                expected = tuple(
+                    argument
+                    for name in names if environment.get(name)
+                    for argument in ("--build-arg", name)
+                )
+                self.assertEqual(args[2:2 + len(expected)], expected)
+                self.assertEqual(args.count("--build-arg"), len(expected) // 2)
+                for value in environment.values():
+                    if value:
+                        self.assertNotIn(value, " ".join(args))
+
+    def test_backend_cli_persistence_and_guards(self) -> None:
+        config = self.make_config("backend-cli")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([
+                "--config", str(config.path), "setup", "--backend", "xpu",
+                "--mano-dir", str(self.mano), "--skip-reconstruction", "--dry-run",
+            ]), 0)
+        self.assertEqual(load_config(config.path).runtime["backend"], "cuda")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([
+                "--config", str(config.path), "status", "--backend=xpu",
+            ]), 0)
+        self.assertEqual(load_config(config.path).runtime["backend"], "xpu")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main([
+                "--config", str(config.path), "simulate", "--dry-run",
+            ]), 0)
+        self.assertIn("scripts/debug/replay.py", output.getvalue())
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main([
+                "--config", str(config.path), "train-expert", "--dry-run",
+                "--max-iterations", "1", "--num-envs", "1",
+            ]), 0)
+        self.assertIn("scripts/train_rl.py", output.getvalue())
+        for stage in ("collect", "finetune", "evaluate"):
+            with self.subTest(stage=stage), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(cli.main(["--config", str(config.path), stage]), 2)
+                self.assertIn("not supported", errors.getvalue())
+
     def make_bundle(self, name: str, *, marker: bytes = b"bundle") -> Path:
         bundle = self.root / name
         (bundle / "threejs_scene").mkdir(parents=True)
@@ -1028,6 +1110,65 @@ class StageTests(Fixture):
         config = self.make_ready_config()
         command = simulate_stages(config, "vega")[0].commands[0].argv
         self.assertEqual(command[command.index("--max_steps") + 1], "2")
+
+    def test_xpu_simulate_uses_flash_chord(self) -> None:
+        config = update_stage_config(
+            self.make_ready_config(), "runtime", {},
+            runtime={"backend": "xpu", "gpu": 2, "image_version": "test"},
+        )
+        for stage, robot, embodiment in zip(
+            simulate_stages(config, "both"),
+            ("sharpa_wave", "vega_sharpa"),
+            ("sharpa_hands", "dexmate_sharpa"),
+            strict=True,
+        ):
+            command = stage.commands[0].argv
+            self.assertIn("flash_chord-xpu:test", command)
+            self.assertIn("ZE_AFFINITY_MASK=2", command)
+            self.assertIn(f"{config.run_root}:/workspace/e2e", command)
+            self.assertIn("PYTHONPATH=/workspace/video_to_data/robotic_grounding/flash_chord/src", command)
+            self.assertIn("scripts/debug/replay.py", command)
+            self.assertIn("device=sycl:0", command)
+            self.assertIn(f"embodiment={embodiment}", command)
+            motion = config.container_path("processed") / "sequence_id=tissue_box_simple" / f"robot_name={robot}"
+            self.assertIn(f"task.parquet='{motion}'", command)
+            self.assertIn("scene.world_count=1", command)
+            self.assertIn("viewer.backend=none", command)
+            self.assertIn("viewer.num_frames=2", command)
+            self.assertNotIn("--gpus", command)
+            self.assertNotIn("scripts/rsl_rl/dummy_agent.py", command)
+            if embodiment == "dexmate_sharpa":
+                self.assertIn("action=residual_joint_position", command)
+                self.assertIn("collision=manipulation", command)
+
+    def test_xpu_train_expert_uses_flash_chord_ppo(self) -> None:
+        config = update_stage_config(
+            self.make_ready_config(), "runtime", {},
+            runtime={"backend": "xpu", "gpu": 2, "image_version": "test"},
+        )
+        stages = train_expert_stages(config, "both", max_iterations=7, num_envs=8)
+        for stage, name, robot in zip(
+            stages, ("floating", "vega"), ("sharpa_wave", "vega_sharpa"), strict=True,
+        ):
+            command = stage.commands[0].argv
+            self.assertIn("flash_chord-xpu:test", command)
+            self.assertIn("ZE_AFFINITY_MASK=2", command)
+            self.assertIn("scripts/train_rl.py", command)
+            self.assertIn("training.device=sycl:0", command)
+            self.assertIn("training.max_iterations=7", command)
+            self.assertIn("scene.world_count=8", command)
+            self.assertIn("logging.mode=offline", command)
+            motion = config.container_path("processed") / "sequence_id=tissue_box_simple" / f"robot_name={robot}"
+            self.assertIn(f"task.parquet='{motion}'", command)
+            self.assertIn(f"output_dir='/workspace/e2e/train_expert/{name}'", command)
+            self.assertEqual(stage.outputs, (config.run_root / "train_expert" / name,))
+            self.assertNotIn("--gpus", command)
+            self.assertNotIn("scripts/rsl_rl/train.py", command)
+            if name == "vega":
+                self.assertIn("embodiment=dexmate_sharpa", command)
+                self.assertIn("action=residual_joint_position", command)
+                self.assertIn("observation=articulated_arm", command)
+                self.assertIn("sim.fps=20", command)
 
     def test_open_loop_uses_standard_joint_evaluator(self) -> None:
         config = self.make_ready_config()

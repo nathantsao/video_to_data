@@ -80,7 +80,7 @@ def _probability(value: str) -> float:
 
 def _normalize_global_args(argv: Sequence[str]) -> list[str]:
     """Allow runner-wide options before or after a subcommand."""
-    value_options = {"--config"}
+    value_options = {"--config", "--backend"}
     flag_options = {"--dry-run", "--force", "--no-resume"}
     globals_: list[str] = []
     remainder: list[str] = []
@@ -116,6 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         help="one-command override; defaults to the active .e2e/current run",
+    )
+    parser.add_argument(
+        "--backend", choices=("cuda", "xpu"), help="compute backend for this run"
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print commands without running them"
@@ -196,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     retarget.add_argument("--embodiment", choices=("floating", "vega", "both"))
 
-    simulate = subparsers.add_parser("simulate", help="run Isaac Lab task smoke checks")
+    simulate = subparsers.add_parser("simulate", help="run task smoke checks (Isaac Lab on CUDA, FlashCHORD on XPU)")
     simulate.add_argument("--embodiment", choices=("floating", "vega", "both"))
 
     train = subparsers.add_parser("train-expert", help="train source RL experts")
@@ -552,6 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 embodiment_contract=args.embodiment_contract,
                 task_profile=args.task_profile,
             )
+            data["runtime"]["backend"] = args.backend or "cuda"
             if args.dry_run:
                 print(json.dumps(data, indent=2, sort_keys=True))
                 return 0
@@ -575,11 +579,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         config = resolve_config(args.config)
+        if args.backend is not None:
+            config = _configure(
+                args, config, "runtime", {}, runtime={"backend": args.backend}
+            )
+        if config.runtime.get("backend", "cuda") == "xpu" and args.command in {
+            "collect", "finetune", "evaluate"
+        }:
+            raise ConfigError(
+                f"{args.command} is not supported by the E2E XPU backend; "
+                "the released workflow requires NVIDIA Isaac Lab/GR00T runtimes"
+            )
         if args.command == "status":
             _status(config, as_json=args.as_json)
         elif args.command == "setup":
             mano = _input_value(args, config, "setup", "mano_dir")
-            groot = _input_value(args, config, "setup", "isaac_groot_dir")
+            groot = (
+                _input_value(args, config, "setup", "isaac_groot_dir")
+                if config.runtime.get("backend", "cuda") == "cuda"
+                or args.isaac_groot_dir is not None
+                else None
+            )
             image = _stage_value(
                 args,
                 config,
@@ -623,7 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config,
                 "setup",
                 parameters,
-                inputs={"mano_dir": mano, "isaac_groot_dir": groot},
+                inputs={"mano_dir": mano, **({"isaac_groot_dir": groot} if groot is not None else {})},
                 runtime={"image_version": image, "gpu": gpu},
             )
             _runner(args, config).run_many(
