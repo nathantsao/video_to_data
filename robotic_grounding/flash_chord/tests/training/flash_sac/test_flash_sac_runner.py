@@ -454,6 +454,8 @@ def test_runner_requires_complete_schemas_before_resume(checkpoint_metadata, mes
     ],
 )
 def test_resume_schema_validation_requires_complete_saved_schemas(saved_metadata, message):
+    _dependencies()
+
     from flash_chord.training.checkpoint_metadata import checkpoint_critic_schema, checkpoint_policy_schema
     from flash_chord.training.flash_sac.runner import _validate_resume_schemas
 
@@ -488,11 +490,15 @@ def test_jax_device_resolution_matches_warp_style_names():
 
     assert resolve_jax_device("cuda:0") == jax.devices("gpu")[0]
     assert resolve_jax_device("gpu:0") == jax.devices("gpu")[0]
+    assert resolve_jax_device("sycl:0") == jax.devices("oneapi")[0]
+    assert resolve_jax_device("sycl:2") == jax.devices("oneapi")[2]
     assert resolve_jax_device("cpu") == jax.devices("cpu")[0]
     with pytest.raises(ValueError, match="unsupported JAX device"):
         resolve_jax_device("tpu:0")
     with pytest.raises(ValueError, match="cannot select"):
         resolve_jax_device("cuda:999")
+    with pytest.raises(ValueError, match="cannot select"):
+        resolve_jax_device("sycl:999")
 
 
 def test_runner_rejects_reordered_critic_context_before_compilation():

@@ -65,6 +65,7 @@ python_version = "3.11"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 markers = [
     "gpu: requires a CUDA device (skipped when unavailable)",
     "sequence_data: requires optional local reference sequence corpora",

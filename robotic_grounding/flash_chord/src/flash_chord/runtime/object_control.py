@@ -20,8 +20,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
 import warp as wp
 
+from flash_chord.newton_compat import TargetMap, control_target_array, target_map_for
 from flash_chord.utils.quat import quat_to_rotvec
 
 
@@ -81,10 +83,12 @@ def _object_control(
     articulations_per_world: int,
     bodies_per_world: int,
     num_joint_dof: int,
+    dof_to_target: wp.array[wp.int32],
+    targets_per_world: int,
     gravity: float,
     mass_normalized_gains: bool,
     body_f: wp.array[wp.spatial_vector],
-    joint_target_pos: wp.array[wp.float32],
+    joint_target: wp.array[wp.float32],
     joint_target_vel: wp.array[wp.float32],
 ) -> None:
     i = wp.tid()
@@ -137,11 +141,24 @@ def _object_control(
         world = i // articulations_per_world
         articulation = i - world * articulations_per_world
         dof_id = world * num_joint_dof + articulation_dof_ids[articulation]
-        joint_target_pos[dof_id] = articulation_target_pos[i]
+        target_id = dof_to_target[articulation_dof_ids[articulation]]
+        if target_id >= 0:
+            joint_target[world * targets_per_world + target_id] = articulation_target_pos[i]
         joint_target_vel[dof_id] = 0.0
 
 
-def apply_object_control(model, state, control, command, scale, params=None):
+def _empty_target_map(world_count: int, device) -> TargetMap:
+    host = np.zeros(0, dtype=np.int32)
+    return TargetMap(
+        world_count=world_count,
+        dofs_per_world=0,
+        targets_per_world=0,
+        dof_to_target_host=host,
+        dof_to_target=wp.zeros(0, dtype=wp.int32, device=device),
+    )
+
+
+def apply_object_control(model, state, control, command, scale, params=None, target_map: TargetMap | None = None):
     """Apply root wrench and articulation targets from persistent buffers in one graph-safe launch."""
     if scale.shape[0] not in (1, command.world_count):
         raise ValueError(f"VOC scale count must be one or the world count {command.world_count}, got {scale.shape[0]}")
@@ -154,6 +171,11 @@ def apply_object_control(model, state, control, command, scale, params=None):
     if articulation_count != expected_articulation_count:
         raise ValueError(f"VOC has {articulation_count} articulation targets; expected {expected_articulation_count}")
     p = params or VOCParams()
+    if target_map is None:
+        if command.num_joint_dof:
+            target_map = target_map_for(model, command.world_count)
+        else:
+            target_map = _empty_target_map(command.world_count, state.body_q.device)
     wp.launch(
         _object_control,
         dim=max(object_count, articulation_count),
@@ -184,8 +206,10 @@ def apply_object_control(model, state, control, command, scale, params=None):
             command.layout.num_articulations,
             command.bodies_per_world,
             command.num_joint_dof,
+            target_map.dof_to_target,
+            target_map.targets_per_world,
             p.gravity,
             p.mass_normalized_gains,
         ],
-        outputs=[state.body_f, control.joint_target_pos, control.joint_target_vel],
+        outputs=[state.body_f, control_target_array(control), control.joint_target_vel],
     )

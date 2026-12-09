@@ -12,6 +12,7 @@
 #   gpu : GPU index (e.g. 0) or "all".                                 Default: 0
 #
 # Build args CUDA_TAG / UV_TAG can be overridden via the environment.
+# FLASH_CHORD_BACKEND=xpu selects the Intel XPU image (Dockerfile.xpu); default is cuda.
 set -euo pipefail
 
 CMD="${1:-}"
@@ -24,6 +25,11 @@ REMAINING_ARGS=()
 
 CUDA_TAG="${CUDA_TAG:-13.0.2-devel-ubuntu24.04}"
 UV_TAG="${UV_TAG:-0.11.21}"
+BACKEND="${FLASH_CHORD_BACKEND:-cuda}"
+case "${BACKEND}" in
+    cuda|xpu) ;;
+    *) echo "FLASH_CHORD_BACKEND must be cuda or xpu (got: ${BACKEND})" >&2; exit 1 ;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEFAULT_V2D_ASSETS_DIR="${REPO_ROOT}/../source/robotic_grounding/robotic_grounding/assets"
@@ -54,6 +60,7 @@ Usage: docker/run.sh {build|start|shell|exec|stop} [tag] [gpu]
 Environment:
   CUDA_TAG / UV_TAG               Override Docker build base versions
   V2D_ASSETS_DIR                  Optional V2D assets root mounted read-only at /v2d/assets
+  FLASH_CHORD_BACKEND             cuda (default) or xpu (Intel GPUs, docker/Dockerfile.xpu)
 
 Examples:
   docker/run.sh build                 # build flash_chord:latest
@@ -63,6 +70,7 @@ Examples:
   docker/run.sh exec latest 0 -- python scripts/debug/view_scene.py --parquet /data/reference.parquet --viewer gl
   docker/run.sh exec -- pytest tests/test_configuration.py -q
   docker/run.sh stop latest 0
+  FLASH_CHORD_BACKEND=xpu docker/run.sh build latest
 USAGE
 }
 
@@ -80,12 +88,25 @@ parse_optional_tag_gpu() {
 
 parse_optional_tag_gpu "$@"
 
-IMAGE_NAME="flash_chord:${TAG}"
-CONTAINER_NAME="flash_chord-${TAG}-gpu${GPU_DEVICE}"
+if [[ "${BACKEND}" == "xpu" ]]; then
+    IMAGE_REPO="flash_chord-xpu"
+    BACKEND_HINT="FLASH_CHORD_BACKEND=xpu "
+else
+    IMAGE_REPO="flash_chord"
+    BACKEND_HINT=""
+fi
+IMAGE_NAME="${IMAGE_REPO}:${TAG}"
+CONTAINER_NAME="${IMAGE_REPO}-${TAG}-gpu${GPU_DEVICE}"
 
-# `--runtime=nvidia` is required on this host for the NVIDIA Container Toolkit to inject
-# the GPU *and* the GL/EGL driver libs (`--gpus` alone leaves the container CPU-only).
-if [[ "${GPU_DEVICE}" == "all" ]]; then
+# CUDA needs `--runtime=nvidia` (`--gpus` alone leaves the container CPU-only on this host).
+# XPU has no --gpus flag: pass the DRM nodes and pin Level Zero devices via ZE_AFFINITY_MASK.
+XPU_ENV=()
+if [[ "${BACKEND}" == "xpu" ]]; then
+    GPU_FLAG=(--device /dev/dri --ipc=host)
+    if [[ "${GPU_DEVICE}" != "all" ]]; then
+        XPU_ENV=(-e "ZE_AFFINITY_MASK=${GPU_DEVICE}")
+    fi
+elif [[ "${GPU_DEVICE}" == "all" ]]; then
     GPU_FLAG=(--runtime=nvidia --gpus all)
 else
     GPU_FLAG=(--runtime=nvidia --gpus "device=${GPU_DEVICE}")
@@ -98,12 +119,24 @@ is_running() {
 case "${CMD}" in
     build)
         echo "Building ${IMAGE_NAME}"
-        DOCKER_BUILDKIT=1 docker build \
-            -f "${REPO_ROOT}/docker/Dockerfile" \
-            --build-arg "CUDA_TAG=${CUDA_TAG}" \
-            --build-arg "UV_TAG=${UV_TAG}" \
-            -t "${IMAGE_NAME}" \
-            "${REPO_ROOT}"
+        if [[ "${BACKEND}" == "xpu" ]]; then
+            WARP_SRC="${WARP_SRC:-${REPO_ROOT}/../../thirdparty/warp}"
+            if [[ ! -d "${WARP_SRC}" ]]; then
+                git clone --branch intel-1.18 https://github.com/nathantsao/warp.git "${WARP_SRC}"
+            fi
+            DOCKER_BUILDKIT=1 docker build \
+                -f "${REPO_ROOT}/docker/Dockerfile.xpu" \
+                --build-context "warp_fork=${WARP_SRC}" \
+                -t "${IMAGE_NAME}" \
+                "${REPO_ROOT}"
+        else
+            DOCKER_BUILDKIT=1 docker build \
+                -f "${REPO_ROOT}/docker/Dockerfile" \
+                --build-arg "CUDA_TAG=${CUDA_TAG}" \
+                --build-arg "UV_TAG=${UV_TAG}" \
+                -t "${IMAGE_NAME}" \
+                "${REPO_ROOT}"
+        fi
         echo "Build complete: ${IMAGE_NAME}"
         ;;
 
@@ -113,7 +146,7 @@ case "${CMD}" in
         else
             if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
                 echo "Image ${IMAGE_NAME} not found. Build it first:" >&2
-                echo "  docker/run.sh build ${TAG}" >&2
+                echo "  ${BACKEND_HINT}docker/run.sh build ${TAG}" >&2
                 exit 1
             fi
 
@@ -164,14 +197,27 @@ case "${CMD}" in
                 WANDB_ENV=(-e "WANDB_API_KEY=${WANDB_API_KEY_VALUE}")
             fi
 
+            NVIDIA_ENV=()
+            XPU_GROUPS=()
+            if [[ "${BACKEND}" == "xpu" ]]; then
+                RENDER_GID="$(getent group render | cut -d: -f3 || true)"
+                if [[ -n "${RENDER_GID}" ]]; then
+                    XPU_GROUPS=(--group-add "${RENDER_GID}")
+                fi
+            else
+                NVIDIA_ENV=(-e NVIDIA_DRIVER_CAPABILITIES=all)
+            fi
+
             docker run -dit --rm \
                 "${GPU_FLAG[@]}" \
+                "${XPU_ENV[@]}" \
+                "${XPU_GROUPS[@]}" \
                 --name "${CONTAINER_NAME}" \
                 --network host \
                 --user "${HOST_UID}:${HOST_GID}" \
                 -e HOME=/tmp \
                 -e "USER=${HOST_USER}" \
-                -e NVIDIA_DRIVER_CAPABILITIES=all \
+                "${NVIDIA_ENV[@]}" \
                 -e "DISPLAY=${DISPLAY:-}" \
                 "${RENDER_ENV[@]}" \
                 "${SSH_ENV[@]}" \
@@ -191,7 +237,7 @@ case "${CMD}" in
     shell)
         if ! is_running; then
             echo "Error: ${CONTAINER_NAME} is not running." >&2
-            echo "Start it first:  docker/run.sh start ${TAG} ${GPU_DEVICE}" >&2
+            echo "Start it first:  ${BACKEND_HINT}docker/run.sh start ${TAG} ${GPU_DEVICE}" >&2
             exit 1
         fi
         exec docker exec -it "${CONTAINER_NAME}" /bin/bash
@@ -208,7 +254,7 @@ case "${CMD}" in
         fi
         if ! is_running; then
             echo "Error: ${CONTAINER_NAME} is not running." >&2
-            echo "Start it first:  docker/run.sh start ${TAG} ${GPU_DEVICE}" >&2
+            echo "Start it first:  ${BACKEND_HINT}docker/run.sh start ${TAG} ${GPU_DEVICE}" >&2
             exit 1
         fi
         exec docker exec -it "${CONTAINER_NAME}" "${EXEC_ARGS[@]}"

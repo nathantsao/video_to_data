@@ -16,6 +16,13 @@ import warp as wp
 
 from flash_chord.assets import ASSETS_DIR
 from flash_chord.embodiments.g1_dex3 import G1_BODY_JOINT_NAMES, G1_DEX3_JOINT_NAMES
+from flash_chord.newton_compat import (
+    TargetMap,
+    control_target_array,
+    model_dof_targets,
+    scatter_dof_targets,
+    target_map_for,
+)
 from flash_chord.runtime.delay import TargetDelayBuffer, TargetDelayConfig
 
 if TYPE_CHECKING:
@@ -626,6 +633,8 @@ class SonicJointResidualAction:
     processed_target: wp.array
     last_sonic_action: wp.array
     joint_target: wp.array
+    delay_target: wp.array
+    target_map: TargetMap
     action_l2: wp.array
     action_rate_l2: wp.array
     actor_action_history: wp.array
@@ -674,7 +683,7 @@ class SonicJointResidualAction:
         if invalid:
             raise ValueError(f"SONIC requires position-capable scalar joint drives, got {invalid}")
 
-        model_default = np.asarray(scene.model.joint_target_pos.numpy(), dtype=np.float32)[:dof_per_world]
+        model_default = model_dof_targets(scene.model, scene.world_count)[:dof_per_world]
         model_stiffness = np.asarray(scene.model.joint_target_ke.numpy(), dtype=np.float32)[:dof_per_world]
         model_effort = np.asarray(scene.model.joint_effort_limit.numpy(), dtype=np.float32)[:dof_per_world]
         sonic_stiffness = model_stiffness[list(sonic_dof_ids)]
@@ -781,6 +790,8 @@ class SonicJointResidualAction:
             processed_target=wp.zeros(world_count * processed_dim, dtype=wp.float32, device=device),
             last_sonic_action=wp.zeros((world_count, SONIC_JOINT_DIM), dtype=wp.float32, device=device),
             joint_target=wp.zeros(world_count * dof_per_world, dtype=wp.float32, device=device),
+            delay_target=wp.zeros(world_count * dof_per_world, dtype=wp.float32, device=device),
+            target_map=target_map_for(scene.model, world_count),
             action_l2=wp.zeros(world_count, dtype=wp.float32, device=device),
             action_rate_l2=wp.zeros(world_count, dtype=wp.float32, device=device),
             actor_action_history=wp.zeros(
@@ -935,11 +946,15 @@ class SonicJointResidualAction:
         self.reference_joint_q_offset = offset
 
     def prepare_control(self, control) -> None:
-        wp.copy(control.joint_target_pos, self.joint_target)
+        scatter_dof_targets(control_target_array(control), self.joint_target, self.target_map)
 
     def apply_control(self, state, control) -> None:
+        if not self.delays:
+            return
+        wp.copy(self.delay_target, self.joint_target)
         for delay in self.delays:
-            delay.advance_into(self.joint_target, control.joint_target_pos)
+            delay.advance_into(self.joint_target, self.delay_target)
+        scatter_dof_targets(control_target_array(control), self.delay_target, self.target_map)
 
     def reset(self, reset_mask: wp.array) -> None:
         wp.launch(

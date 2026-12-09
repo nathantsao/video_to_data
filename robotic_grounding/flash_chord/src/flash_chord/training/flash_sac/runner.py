@@ -42,16 +42,17 @@ from flash_chord.training.flash_sac.learner import (
 )
 from flash_chord.training.progress import TrainingProgress
 
-_DEVICE_PATTERN = re.compile(r"^(cuda|gpu|cpu)(?::([0-9]+))?$")
+_DEVICE_PATTERN = re.compile(r"^(cuda|gpu|sycl|cpu)(?::([0-9]+))?$")
+_JAX_PLATFORMS = {"cuda": "gpu", "gpu": "gpu", "sycl": "oneapi", "cpu": "cpu"}
 
 
 def resolve_jax_device(name: str) -> jax.Device:
     """Resolve one Warp-style device name to the matching logical JAX device."""
     match = _DEVICE_PATTERN.fullmatch(name)
     if match is None:
-        raise ValueError(f"unsupported JAX device {name!r}; expected cuda:N, gpu:N, or cpu:N")
+        raise ValueError(f"unsupported JAX device {name!r}; expected cuda:N, gpu:N, sycl:N, or cpu:N")
     requested_platform, raw_index = match.groups()
-    platform = "gpu" if requested_platform in {"cuda", "gpu"} else "cpu"
+    platform = _JAX_PLATFORMS[requested_platform]
     index = int(raw_index or 0)
     devices = jax.devices(platform)
     if index >= len(devices):

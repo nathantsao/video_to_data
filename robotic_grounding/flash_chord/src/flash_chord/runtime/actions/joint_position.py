@@ -13,6 +13,7 @@ import warp as wp
 
 from flash_chord.embodiments.base import ScalarJointSelection
 from flash_chord.embodiments.binding import DeviceRobotReference
+from flash_chord.newton_compat import TargetMap, control_target_array, scatter_dof_targets, target_map_for
 from flash_chord.runtime.delay import TargetDelayBuffer, TargetDelayConfig
 from flash_chord.runtime.residual import build_residual_mapping, filter_residual, map_residual_input
 
@@ -226,6 +227,7 @@ class ResidualJointPositionAction:
     processed_target: wp.array
     rate_initialized: wp.array
     joint_target: wp.array
+    target_map: TargetMap
     action_l2: wp.array
     action_rate_l2: wp.array
     delay: TargetDelayBuffer | None
@@ -348,6 +350,7 @@ class ResidualJointPositionAction:
             processed_target=wp.zeros(scene.world_count * action_dim, dtype=wp.float32, device=device),
             rate_initialized=wp.zeros(scene.world_count, dtype=wp.int32, device=device),
             joint_target=wp.zeros(scene.world_count * world_num_joint_dof, dtype=wp.float32, device=device),
+            target_map=target_map_for(scene.model, scene.world_count),
             action_l2=wp.zeros(scene.world_count, dtype=wp.float32, device=device),
             action_rate_l2=wp.zeros(scene.world_count, dtype=wp.float32, device=device),
             delay=delay,
@@ -416,11 +419,11 @@ class ResidualJointPositionAction:
 
     def prepare_control(self, control) -> None:
         if self.delay is None:
-            wp.copy(control.joint_target_pos, self.joint_target)
+            scatter_dof_targets(control_target_array(control), self.joint_target, self.target_map)
 
     def apply_control(self, state, control) -> None:
         if self.delay is not None:
-            wp.copy(control.joint_target_pos, self.delay.advance(self.joint_target))
+            scatter_dof_targets(control_target_array(control), self.delay.advance(self.joint_target), self.target_map)
 
     def reset(self, reset_mask: wp.array) -> None:
         wp.launch(

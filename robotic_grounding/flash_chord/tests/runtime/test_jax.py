@@ -8,14 +8,14 @@ import pytest
 pytestmark = pytest.mark.gpu
 
 
-def test_warp_jax_views_share_pointer_shape_dtype_and_mutations():
+def test_warp_jax_views_share_pointer_shape_dtype_and_mutations(accel_device):
     jax = pytest.importorskip("jax")
     import jax.numpy as jnp
     import warp as wp
 
     from flash_chord.runtime.jax import from_jax, to_jax
 
-    with wp.ScopedDevice("cuda:0"):
+    with wp.ScopedDevice(accel_device):
         warp_array = wp.array(np.arange(6, dtype=np.float32), dtype=wp.float32)
         jax_view = to_jax(warp_array, shape=(2, 3))
         assert jax_view.shape == (2, 3)
@@ -29,13 +29,13 @@ def test_warp_jax_views_share_pointer_shape_dtype_and_mutations():
 
         jax_array = jax.device_put(
             jnp.arange(4, dtype=jnp.int32),
-            device=wp.device_to_jax("cuda:0"),
+            device=wp.device_to_jax(accel_device),
         )
         jax_array.block_until_ready()
         warp_view = from_jax(jax_array)
         assert warp_view.shape == (4,)
         assert warp_view.dtype == wp.int32
-        assert warp_view.device == wp.get_device("cuda:0")
+        assert warp_view.device == wp.get_device(accel_device)
         assert warp_view.ptr == jax_array.unsafe_buffer_pointer()
 
         warp_view.assign(np.array([7, 8, 9, 10], dtype=np.int32))
@@ -43,13 +43,13 @@ def test_warp_jax_views_share_pointer_shape_dtype_and_mutations():
         np.testing.assert_array_equal(np.asarray(jax_array), [7, 8, 9, 10])
 
 
-def test_to_jax_rejects_shape_with_different_element_count():
+def test_to_jax_rejects_shape_with_different_element_count(accel_device):
     pytest.importorskip("jax")
     import warp as wp
 
     from flash_chord.runtime.jax import to_jax
 
-    with wp.ScopedDevice("cuda:0"):
+    with wp.ScopedDevice(accel_device):
         array = wp.zeros(6, dtype=wp.float32)
         with pytest.raises(ValueError, match="requested shape"):
             to_jax(array, shape=(2, 4))

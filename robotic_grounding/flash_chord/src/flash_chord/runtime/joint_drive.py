@@ -21,6 +21,8 @@ from mujoco_warp._src.types import vec10f
 import numpy as np
 import warp as wp
 
+from flash_chord.newton_compat import control_target_array, target_map_for
+
 _JOINT_TARGET_SOURCE = 0
 
 
@@ -114,15 +116,17 @@ class JointPositionIntegralConfig:
 def _apply_joint_position_integral(
     joint_q: wp.array(dtype=wp.float32),
     joint_qd: wp.array(dtype=wp.float32),
-    joint_target_pos: wp.array(dtype=wp.float32),
+    joint_target: wp.array(dtype=wp.float32),
     joint_q_ids: wp.array(dtype=wp.int32),
     joint_dof_ids: wp.array(dtype=wp.int32),
+    joint_target_ids: wp.array(dtype=wp.int32),
     kp: wp.array(dtype=wp.float32),
     kd: wp.array(dtype=wp.float32),
     effort_limit: wp.array(dtype=wp.float32),
     integral_velocity: wp.array(dtype=wp.float32),
     coords_per_world: int,
     dofs_per_world: int,
+    targets_per_world: int,
     dt: float,
     gain_s_inv2: float,
     max_effort_fraction: float,
@@ -132,7 +136,8 @@ def _apply_joint_position_integral(
     state_id = world * joint_dof_ids.shape[0] + joint
     q_id = world * coords_per_world + joint_q_ids[joint]
     dof_id = world * dofs_per_world + joint_dof_ids[joint]
-    error = joint_target_pos[dof_id] - joint_q[q_id]
+    target_id = world * targets_per_world + joint_target_ids[joint]
+    error = joint_target[target_id] - joint_q[q_id]
 
     nominal_effort = wp.clamp(
         kp[joint] * error - kd[joint] * joint_qd[dof_id],
@@ -173,8 +178,10 @@ class JointPositionIntegral:
     joint_count: int
     coords_per_world: int
     dofs_per_world: int
+    targets_per_world: int
     joint_q_ids: wp.array
     joint_dof_ids: wp.array
+    joint_target_ids: wp.array
     kp: wp.array
     kd: wp.array
     effort_limit: wp.array
@@ -213,13 +220,16 @@ class JointPositionIntegral:
             raise ValueError("position integral requires positive damping gains and effort limits")
         resolved_device = device or model.device
         joint_count = len(dof_ids)
+        target_map = target_map_for(model, world_count)
         return cls(
             world_count=world_count,
             joint_count=joint_count,
             coords_per_world=coords_per_world,
             dofs_per_world=dofs_per_world,
+            targets_per_world=target_map.targets_per_world,
             joint_q_ids=wp.array(q_ids, dtype=wp.int32, device=resolved_device),
             joint_dof_ids=wp.array(dof_ids, dtype=wp.int32, device=resolved_device),
+            joint_target_ids=wp.array(target_map.target_ids(dof_ids), dtype=wp.int32, device=resolved_device),
             kp=wp.array(selected_kp[0], dtype=wp.float32, device=resolved_device),
             kd=wp.array(selected_kd[0], dtype=wp.float32, device=resolved_device),
             effort_limit=wp.array(selected_effort[0], dtype=wp.float32, device=resolved_device),
@@ -236,15 +246,17 @@ class JointPositionIntegral:
             inputs=[
                 state.joint_q,
                 state.joint_qd,
-                control.joint_target_pos,
+                control_target_array(control),
                 self.joint_q_ids,
                 self.joint_dof_ids,
+                self.joint_target_ids,
                 self.kp,
                 self.kd,
                 self.effort_limit,
                 self.integral_velocity,
                 self.coords_per_world,
                 self.dofs_per_world,
+                self.targets_per_world,
                 self.dt,
                 self.gain_s_inv2,
                 self.max_effort_fraction,

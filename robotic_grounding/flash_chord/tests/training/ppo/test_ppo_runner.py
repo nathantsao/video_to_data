@@ -229,6 +229,8 @@ def test_runner_logs_applies_override_and_saves_each_iteration(tmp_path):
 
 
 def test_wandb_logger_versions_checkpoint_artifact_with_iteration_alias(monkeypatch, tmp_path):
+    _dependencies()
+
     artifacts = []
     init_options = []
 

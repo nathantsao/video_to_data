@@ -37,6 +37,7 @@ from flash_chord.embodiments.sharpa_collision import (
     sharpa_excluded_contacts,
     sharpa_object_contact_links,
 )
+from flash_chord.newton_compat import dof_joint_targets, write_builder_joint_targets
 from flash_chord.utils.labels import side_of
 from flash_chord.utils.quat import wxyz_to_rotvec, wxyz_to_xyzw
 
@@ -183,7 +184,7 @@ class SharpaHands:
                     builder.joint_velocity_limit[dof] = spec.velocity_limit
                 if spec.friction is not None:
                     builder.joint_friction[dof] = spec.friction
-                builder.joint_target_pos[dof] = spec.default_pos
+            write_builder_joint_targets(builder, j, [spec.default_pos] * n)
             if not is_ball:  # seed initial joint_q for single-coord joints
                 for k in range(n):
                     builder.joint_q[q_start + k] = spec.default_pos
@@ -293,7 +294,7 @@ class SharpaHands:
             raise TypeError("SharpaHands requires a HandPoseReference")
         joint_q = np.tile(np.asarray(builder.joint_q, dtype=np.float32), (reference.num_frames, 1))
         joint_target = np.tile(
-            np.asarray(builder.joint_target_pos, dtype=np.float32),
+            np.asarray(dof_joint_targets(builder), dtype=np.float32),
             (reference.num_frames, 1),
         )
         for hand in layout.hands:

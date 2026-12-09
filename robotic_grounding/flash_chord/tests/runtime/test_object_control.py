@@ -6,6 +6,21 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import warp as wp
+
+from flash_chord.newton_compat import TargetMap, control_target_array, joint_target_attr
+
+
+def _identity_target_map(world_count: int, dofs_per_world: int) -> TargetMap:
+    """DOF-layout map (every DOF is its own scalar target), matching the legacy Newton 1.2 layout."""
+    ids = np.arange(dofs_per_world, dtype=np.int32)
+    return TargetMap(
+        world_count=world_count,
+        dofs_per_world=dofs_per_world,
+        targets_per_world=dofs_per_world,
+        dof_to_target_host=ids,
+        dof_to_target=wp.array(ids, dtype=wp.int32),
+    )
 
 pytestmark = pytest.mark.gpu
 
@@ -200,7 +215,7 @@ def test_voc_uses_each_objects_total_mass_and_root_origin_velocity():
             body_f=wp.zeros(3, dtype=wp.spatial_vector),
         )
         control = SimpleNamespace(
-            joint_target_pos=wp.zeros(0, dtype=wp.float32),
+            **{joint_target_attr(): wp.zeros(0, dtype=wp.float32)},
             joint_target_vel=wp.zeros(0, dtype=wp.float32),
         )
         command = _command(
@@ -249,7 +264,7 @@ def test_voc_direct_gain_mode_matches_force_torque_controller_units():
             body_f=wp.zeros(1, dtype=wp.spatial_vector),
         )
         control = SimpleNamespace(
-            joint_target_pos=wp.zeros(0, dtype=wp.float32),
+            **{joint_target_attr(): wp.zeros(0, dtype=wp.float32)},
             joint_target_vel=wp.zeros(0, dtype=wp.float32),
         )
         command = _command(
@@ -305,7 +320,7 @@ def test_articulation_voc_writes_targets_and_updates_a_captured_graph():
             body_f=wp.zeros(0, dtype=wp.spatial_vector),
         )
         control = SimpleNamespace(
-            joint_target_pos=wp.full(world_count * num_joint_dof, value=7.0, dtype=wp.float32),
+            **{joint_target_attr(): wp.full(world_count * num_joint_dof, value=7.0, dtype=wp.float32)},
             joint_target_vel=wp.full(world_count * num_joint_dof, value=-7.0, dtype=wp.float32),
         )
         command = _command(
@@ -317,17 +332,18 @@ def test_articulation_voc_writes_targets_and_updates_a_captured_graph():
             articulation_target_pos=targets,
         )
         scale = wp.array([0.0, 0.25, 1.0, 1.0], dtype=wp.float32)
+        target_map = _identity_target_map(world_count, num_joint_dof)
 
-        apply_object_control(model, state, control, command, scale=scale)
-        target_pos = control.joint_target_pos.numpy().reshape(world_count, num_joint_dof)
+        apply_object_control(model, state, control, command, scale=scale, target_map=target_map)
+        target_pos = control_target_array(control).numpy().reshape(world_count, num_joint_dof)
         target_vel = control.joint_target_vel.numpy().reshape(world_count, num_joint_dof)
 
         with wp.ScopedCapture("cuda:0") as capture:
-            apply_object_control(model, state, control, command, scale=scale)
+            apply_object_control(model, state, control, command, scale=scale, target_map=target_map)
         updated_targets = targets + 0.5
         command.articulation_target_pos.assign(updated_targets)
         wp.capture_launch(capture.graph)
-        captured_pos = control.joint_target_pos.numpy().reshape(world_count, num_joint_dof)
+        captured_pos = control_target_array(control).numpy().reshape(world_count, num_joint_dof)
         captured_vel = control.joint_target_vel.numpy().reshape(world_count, num_joint_dof)
 
     np.testing.assert_array_equal(target_pos[:, 0], 7.0)

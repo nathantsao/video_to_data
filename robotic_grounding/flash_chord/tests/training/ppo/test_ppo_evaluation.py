@@ -59,6 +59,11 @@ def test_policy_action_is_deterministic_by_default_and_stochastic_on_request():
 
 
 def test_evaluation_config_validates_checkpoint():
+    pytest.importorskip("jax")
+    pytest.importorskip("flax")
+    pytest.importorskip("optax")
+    pytest.importorskip("distrax")
+
     from flash_chord.training.ppo.evaluation import EvaluationConfig
 
     with pytest.raises(ValueError, match="checkpoint"):

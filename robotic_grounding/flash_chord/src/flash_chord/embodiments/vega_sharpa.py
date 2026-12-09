@@ -42,6 +42,7 @@ from flash_chord.embodiments.sharpa_collision import (
     sharpa_excluded_contacts,
     sharpa_object_contact_links,
 )
+from flash_chord.newton_compat import write_builder_joint_targets
 from flash_chord.utils.labels import side_of
 
 _VEGA_URDF = ASSETS_DIR / "urdfs" / "vega_sharpa" / "v2" / "vega_sharpa_58dof.urdf"
@@ -239,7 +240,6 @@ class VegaSharpa:
                 builder.joint_target_ke[dof] = feedback_scale * spec.kp
                 builder.joint_target_kd[dof] = feedback_scale * spec.kd
                 builder.joint_target_mode[dof] = int(newton.JointTargetMode.POSITION_VELOCITY)
-                builder.joint_target_pos[dof] = spec.default_pos
                 builder.joint_armature[dof] = spec.armature
                 builder.joint_effort_limit[dof] = spec.effort_limit
                 if spec.velocity_limit is not None:
@@ -247,6 +247,7 @@ class VegaSharpa:
                 if spec.friction is not None:
                     builder.joint_friction[dof] = spec.friction
                 builder.joint_q[q_start + k] = spec.default_pos
+            write_builder_joint_targets(builder, j, [spec.default_pos] * (lin + ang))
         if cfg.gravity_compensation:
             actgravcomp = builder.custom_attributes["mujoco:jnt_actgravcomp"].values
             for dof in range(builder.joint_dof_count):

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wrist tracking control for floating-hand embodiments.
 
-Prismatic + finger joints are position-controlled via ``control.joint_target_pos``; the ball wrist
+Prismatic + finger joints are position-controlled via the Newton position-target array (``joint_target_q``,
+see :mod:`flash_chord.newton_compat`); the ball wrist
 joint is effort-controlled by :func:`control_wrist_orientation` (proportional torque toward a target
 rotation vector; velocity damping is implicit via ``mujoco:dof_passive_damping``).
 """
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 import warp as wp
 
 from flash_chord.embodiments.base import EmbodimentLayout
+from flash_chord.newton_compat import TargetMap, control_target_array, scatter_dof_targets, target_map_for
 from flash_chord.utils.quat import quat_inv_xyzw, quat_mul_xyzw, quat_to_rotvec
 
 
@@ -68,6 +70,7 @@ class WristController:
     num_joint_q: int  # per world
     num_joint_dof: int  # per world
     world_count: int
+    target_map: TargetMap
 
     @classmethod
     def from_layout(cls, layout: EmbodimentLayout, model, world_count: int, kp: float = 25.0, tau_max: float = 45.0, device=None):
@@ -83,13 +86,14 @@ class WristController:
             num_joint_q=model.joint_coord_count // world_count,
             num_joint_dof=model.joint_dof_count // world_count,
             world_count=world_count,
+            target_map=target_map_for(model, world_count),
         )
 
     def write_position_targets(self, control, targets: wp.array) -> None:
         """Route ``targets`` into the solver's position-target buffer (prismatic + finger; the ball
         rotvec slot is ignored by the solver since the ball is effort-controlled). Call once per
         control frame. ``targets`` is the per-world DOF target vector (world_count * num_joint_dof)."""
-        wp.copy(control.joint_target_pos, targets)
+        scatter_dof_targets(control_target_array(control), targets, self.target_map)
 
     def apply_wrist_effort(self, state, control, targets: wp.array) -> None:
         """Launch the ball-joint effort PD toward each wrist's target rotvec (read from ``targets``

@@ -9,6 +9,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pytest
 
+from flash_chord.newton_compat import dof_joint_targets
+
 pytestmark = pytest.mark.gpu
 
 
@@ -199,4 +201,4 @@ def test_g1_control_parameters_and_default_pose_match_upstream(g1):
             0.0,
         )
         assert builder.joint_q[q_id] == pytest.approx(expected_default)
-        assert builder.joint_target_pos[dof_id] == pytest.approx(expected_default)
+        assert dof_joint_targets(builder)[dof_id] == pytest.approx(expected_default)

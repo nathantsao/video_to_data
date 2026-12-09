@@ -1,0 +1,142 @@
+# syntax=docker/dockerfile:1.7
+#
+# Intel XPU image for flash_chord. Mirrors the CUDA image in Dockerfile, with
+# these differences:
+#   - Python 3.12 (jax[oneapi] requires >= 3.12; flash_chord allows 3.11-3.12).
+#   - warp-lang is the Intel SYCL fork (intel-1.18, warp-sycl.so) instead of
+#     PyPI warp-lang==1.14.0 (CUDA). It is built from source with icpx.
+#   - JAX runs on the oneAPI PJRT plugin (jax[oneapi]==0.12.1) with flax 0.12.12.
+#     flax 0.12.7 does not import on this JAX (needs hijax.HiPrimitive).
+#   - onnxruntime-gpu and jax[cuda13] are dropped (CUDA-only).
+#
+# Dependencies are listed explicitly rather than taken from uv.lock, because
+# pyproject.xpu.toml pins the XPU set (Newton 1.8.0). 
+# Keep the XPU pins in sync with pyproject.xpu.toml when bumping.
+# pyproject.toml + uv.lock pin the JAX/CUDA set (Newton 1.2.0).
+#
+# Build (from the flash_chord directory, pass the warp fork as a named context):
+#   docker build -f docker/Dockerfile.xpu \
+#     --build-context warp_fork=../../thirdparty/warp \
+#     -t flash_chord:xpu .
+#
+# Run (Intel GPUs visible via DRM nodes; there is no --gpus flag on Intel):
+#   docker run --rm -it --device /dev/dri --ipc=host \
+#     --group-add "$(getent group render | cut -d: -f3)" flash_chord:xpu
+#
+ARG UBUNTU_TAG=24.04
+
+#####################################################################
+# base: Intel GPU runtime, oneAPI DPC++ compiler, Python 3.12 venv
+#####################################################################
+FROM ubuntu:${UBUNTU_TAG} AS base
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# OpenGL / EGL / X11 client libs (headless GUI), fonts, tooling.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl wget gpg git build-essential \
+        python3.12 python3.12-venv python3.12-dev \
+        libglvnd0 libgl1 libglx0 libegl1 libgles2 libopengl0 \
+        libglu1-mesa libosmesa6 libglfw3 \
+        libx11-6 libxext6 libxrender1 libxi6 libxrandr2 libxcursor1 \
+        libxinerama1 libxfixes3 libxxf86vm1 libxkbcommon0 libxcb1 \
+        fontconfig libfreetype6 xvfb \
+    && rm -rf /var/lib/apt/lists/*
+
+# Intel graphics compute runtime (Level Zero + OpenCL) for XPU device access.
+RUN wget -qO- https://repositories.intel.com/gpu/intel-graphics.key \
+       | gpg --dearmor -o /usr/share/keyrings/intel-graphics.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble unified" \
+       > /etc/apt/sources.list.d/intel-gpu.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libze1 libze-intel-gpu1 intel-opencl-icd \
+    && rm -rf /var/lib/apt/lists/*
+
+# oneAPI DPC++ compiler (icpx) for the warp-sycl.so build. Its libsycl runtime
+# is needed at run time, so its lib dir is registered with the dynamic linker.
+RUN wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi.gpg] https://apt.repos.intel.com/oneapi all main" \
+       > /etc/apt/sources.list.d/oneapi.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        intel-oneapi-compiler-dpcpp-cpp intel-ocloc \
+    && rm -rf /var/lib/apt/lists/* \
+    && echo "/opt/intel/oneapi/compiler/latest/lib" > /etc/ld.so.conf.d/oneapi-sycl.conf \
+    && ldconfig
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}" \
+    PIP_NO_CACHE_DIR=1
+
+RUN python3.12 -m venv "${VIRTUAL_ENV}" \
+    && pip install --upgrade pip
+
+#####################################################################
+# warp: build the Intel SYCL warp fork (warp-sycl.so) from the named context
+#####################################################################
+FROM base AS warp
+
+COPY --from=warp_fork . /opt/warp-src
+
+# Same build as `mujoco_intel build` (--sycl --no-cuda). setvars.sh is sourced
+# only inside this RUN so its LD_LIBRARY_PATH does not leak into later layers.
+RUN bash -c 'set -eo pipefail; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    pip install numpy cmake ninja; \
+    cd /opt/warp-src && python build_lib.py --sycl --no-cuda; \
+    test -f /opt/warp-src/warp/bin/warp-sycl.so'
+
+# Put the fork on sys.path ahead of any PyPI warp-lang installed later.
+RUN python -c "import site, pathlib; pathlib.Path(site.getsitepackages()[0], 'zz_intel_warp_fork.pth').write_text('/opt/warp-src\n')"
+
+#####################################################################
+# deps: non-CUDA runtime and training dependencies
+#####################################################################
+FROM warp AS deps
+
+WORKDIR /workspace
+# Installed without warp-lang; the fork is the only warp (removed below).
+RUN pip install \
+        "coacd==1.0.11" \
+        "hydra-core==1.3.2" \
+        "imageio-ffmpeg==0.6.0" \
+        "imgui-bundle==1.92.801" \
+        "mujoco==3.17.0" \
+        "mujoco-warp==3.17.0" \
+        "newton==1.8.0" \
+        "numpy==2.4.6" \
+        "omegaconf==2.3.1" \
+        "pillow==12.2.0" \
+        "pyarrow==24.0.0" \
+        "pyglet==2.1.14" \
+        "scipy==1.18.0" \
+        "trimesh==4.12.2" \
+        "usd-core==26.5" \
+        "viser==1.0.30" \
+        "pytest>=8.0" \
+        "distrax==0.1.9" \
+        "flax==0.12.12" \
+        "jax[oneapi]==0.12.1" \
+        "optax==0.2.8" \
+        "safetensors==0.8.0" \
+        "wandb==0.22.2" \
+    && pip uninstall -y warp-lang \
+    && python -c "import warp as wp, sys; assert wp.__file__.startswith('/opt/warp-src'), wp.__file__; print('warp', wp.config.version, 'from', wp.__file__)" \
+    && python -c "import jax, flax, optax, distrax; print('jax', jax.__version__)"
+
+#####################################################################
+# dev: source baked at /workspace (bind-mount the repo there to override it
+#      for live editing); flash_chord imports via PYTHONPATH=/workspace/src
+#####################################################################
+FROM deps AS dev
+
+WORKDIR /workspace
+COPY . /workspace
+RUN pip install --no-deps -e /workspace \
+    && python -c "import hydra, omegaconf; assert hydra.__version__ == '1.3.2'"
+ENV PYTHONPATH=/workspace/src
+# JAX's oneAPI PJRT plugin needs the venv lib dir first on LD_LIBRARY_PATH;
+# without it the plugin silently falls back to CPU.
+ENV LD_LIBRARY_PATH=/opt/venv/lib
+CMD ["bash"]

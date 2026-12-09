@@ -30,6 +30,7 @@ from flash_chord.embodiments.binding import (
     build_robot_reference_binding,
 )
 from flash_chord.embodiments.frames import capture_body_ids
+from flash_chord.newton_compat import write_builder_joint_targets
 
 _G1_DEX3_URDF = ASSETS_DIR / "urdfs" / "g1" / "main_with_hand.urdf"
 _SIDES = ("left", "right")
@@ -250,7 +251,7 @@ class G1Dex3:
             builder.joint_target_ke[dof_id] = spec.kp
             builder.joint_target_kd[dof_id] = spec.kd
             builder.joint_target_mode[dof_id] = int(newton.JointTargetMode.POSITION)
-            builder.joint_target_pos[dof_id] = spec.default_pos
+            write_builder_joint_targets(builder, joint, [spec.default_pos])
             builder.joint_armature[dof_id] = spec.armature
             builder.joint_effort_limit[dof_id] = spec.effort_limit
             if spec.velocity_limit is not None:

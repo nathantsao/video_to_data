@@ -5,6 +5,8 @@
 import numpy as np
 import pytest
 
+from flash_chord.newton_compat import control_target_array
+
 pytestmark = pytest.mark.gpu
 
 
@@ -161,7 +163,7 @@ def _torque_pulse(*, passive: bool):
     state_0, state_1 = model.state(), model.state()
     control = model.control()
     contacts = model.contacts()
-    control.joint_target_pos.assign([0.8])
+    control_target_array(control).assign([0.8])
     control.joint_target_vel.zero_()
     if not passive:
         drive = ScaledJointTargetDrive.build(solver, (0,), world_count=1)
@@ -204,7 +206,7 @@ def test_full_scaled_implicit_drive_is_bounded_at_100_hz():
         state_0, state_1 = model.state(), model.state()
         control = model.control()
         contacts = model.contacts()
-        control.joint_target_pos.assign([0.5])
+        control_target_array(control).assign([0.5])
         control.joint_target_vel.zero_()
         drive = ScaledJointTargetDrive.build(solver, (0,), world_count=1)
         drive.apply(wp.array([1.0], dtype=wp.float32))

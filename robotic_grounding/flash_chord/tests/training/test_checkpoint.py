@@ -51,6 +51,7 @@ def test_checkpoint_rejects_incompatible_shape_or_dtype(tmp_path, template):
 
 
 def test_checkpoint_metadata_rejects_unknown_format(tmp_path):
+    pytest.importorskip("jax")
     safetensors = pytest.importorskip("safetensors.numpy")
 
     from flash_chord.training.checkpoint import read_checkpoint_metadata
