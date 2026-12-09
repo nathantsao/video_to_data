@@ -11,6 +11,7 @@ import torch
 import numpy as np
 from PIL import Image
 from v2d.common.datatypes import DepthImage, CameraIntrinsics
+from v2d.common.device import get_device
 
 _model = None
 
@@ -43,7 +44,7 @@ def _get_model(weights_path: str):
 
         print(f"Loading MoGeV2 from local checkpoint: {checkpoint_path}")
         _model = MoGeModel.from_pretrained(checkpoint_path)
-        _model.to("cuda")
+        _model.to(get_device())
         _model.eval()
     return _model
 
@@ -80,7 +81,7 @@ def image_to_depth(
         image = image.convert('RGB')
 
     img_array = np.asarray(image)
-    input_tensor = _preprocess_numpy(img_array).unsqueeze(0).to("cuda")
+    input_tensor = _preprocess_numpy(img_array).unsqueeze(0).to(get_device())
 
     fov_x: float | None = None
     if input_intrinsics_path is not None:

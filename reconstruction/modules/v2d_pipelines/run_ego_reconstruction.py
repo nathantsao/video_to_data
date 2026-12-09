@@ -598,6 +598,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--reregister_iou_thresh", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--dev", action="store_true")
+    p.add_argument(
+        "--device",
+        choices=("auto", "xpu", "cuda", "cpu"),
+        default=None,
+        help="Accelerator backend for all containers (default: $V2D_DEVICE or auto-detect; "
+        "per-stage override: V2D_DEVICE_<MODULE>=cpu)",
+    )
+    p.add_argument(
+        "--device_index",
+        type=int,
+        default=None,
+        help="Accelerator index exposed to containers (ZE_AFFINITY_MASK on xpu, CUDA_VISIBLE_DEVICES on cuda)",
+    )
 
     p.add_argument("--sam2_bbox_pad", type=float, default=0.05)
     p.set_defaults(sam2_square_wilor_bboxes=False)
@@ -828,6 +841,12 @@ def _run_hamer(args: argparse.Namespace) -> Path:
 
 def run_from_args(args: argparse.Namespace) -> None:
     """Run the selected reconstruction pipeline from parsed arguments."""
+    # The backend is process-global environment read by v2d.docker.backend, so no wrapper
+    # signatures change. Explicit flags win over a pre-set environment.
+    if getattr(args, "device", None):
+        os.environ["V2D_DEVICE"] = args.device
+    if getattr(args, "device_index", None) is not None:
+        os.environ["V2D_DEVICE_INDEX"] = str(args.device_index)
     _validate_args(args)
     if args.hand_tracking == "dynhamr":
         final_result_dir = _run_dynhamr(args)

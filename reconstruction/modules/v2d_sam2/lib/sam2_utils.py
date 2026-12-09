@@ -23,11 +23,49 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from tqdm import tqdm
 
 from sam2.modeling.sam2_base import NO_OBJ_SCORE, SAM2Base
+import sam2.utils.misc as _sam2_misc
 from sam2.utils.misc import concat_points, fill_holes_in_mask_scores
 from huggingface_hub import hf_hub_download
 from hydra import compose
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
+
+from v2d.common.device import get_device
+
+
+def _cpu_connected_components(mask):
+    """OpenCV replacement for SAM2's CUDA ``_C.get_connected_componnets`` op.
+
+    Same contract as ``sam2.utils.misc.get_connected_components``: ``mask`` is
+    (N, 1, H, W) with 1 = foreground; returns int32 ``labels`` and per-pixel
+    component ``counts`` (0 on background), both (N, 1, H, W), 8-connectivity.
+    """
+    import cv2
+
+    binary = mask.to(torch.uint8).contiguous().cpu().numpy()
+    labels = np.zeros(binary.shape, dtype=np.int32)
+    counts = np.zeros(binary.shape, dtype=np.int32)
+    for i in range(binary.shape[0]):
+        _, lab, stats, _ = cv2.connectedComponentsWithStats(binary[i, 0], connectivity=8)
+        areas = stats[:, cv2.CC_STAT_AREA].astype(np.int32)
+        areas[0] = 0  # label 0 is background
+        labels[i, 0] = lab
+        counts[i, 0] = areas[lab]
+    return torch.from_numpy(labels).to(mask.device), torch.from_numpy(counts).to(mask.device)
+
+
+def _install_connected_components_fallback():
+    """Without the compiled SAM2 CUDA op (XPU/CPU images build with SAM2_BUILD_CUDA=0),
+    ``fill_holes_in_mask_scores`` would skip hole filling with a per-frame warning.
+    Use the OpenCV implementation instead so results match the CUDA op."""
+    try:
+        from sam2 import _C  # noqa: F401
+    except ImportError:
+        _sam2_misc.get_connected_components = _cpu_connected_components
+
+
+_install_connected_components_fallback()
+
 
 HF_MODEL_ID_TO_FILENAMES = {
     "facebook/sam2-hiera-tiny": (
@@ -67,7 +105,7 @@ HF_MODEL_ID_TO_FILENAMES = {
 def build_sam2_video_predictor_low_mem(
     config_file,
     ckpt_path=None,
-    device="cuda",
+    device=None,
     mode="eval",
     hydra_overrides_extra=[],
     apply_postprocessing=True,
@@ -96,7 +134,7 @@ def build_sam2_video_predictor_low_mem(
         sd = torch.load(ckpt_path, map_location="cpu", weights_only=True)["model"]
         model.load_state_dict(sd)
         
-    model = model.to(device)
+    model = model.to(get_device() if device is None else device)
     if mode == "eval":
         model.eval()
     return model
@@ -125,9 +163,11 @@ class LazyFrameLoader:
         offload_video_to_cpu,
         img_mean=(0.485, 0.456, 0.406),
         img_std=(0.229, 0.224, 0.225),
-        compute_device=torch.device("cuda"),
+        compute_device=None,
         cache_size=10,  # Number of frames to keep in memory
     ):
+        if compute_device is None:
+            compute_device = get_device()
         self.video_path = video_path
         self.image_size = image_size
         self.offload_video_to_cpu = offload_video_to_cpu

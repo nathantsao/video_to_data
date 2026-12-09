@@ -3,6 +3,7 @@
 import os
 import subprocess
 
+from v2d.docker.backend import image_ref, proxy_env_args
 from v2d.droid_slam.docker._config import IMAGE_NAME, MODULES_DIR
 
 
@@ -14,12 +15,13 @@ def run_download(output_dir: str, dev: bool = False) -> None:
         "docker", "run", "--rm",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-e", "HOME=/tmp",
+        *proxy_env_args(),
         "-v", f"{output_dir}:/data/weights",
     ]
     if dev:
         cmd += ["-v", f"{MODULES_DIR}:/workspace"]
     cmd += [
-        IMAGE_NAME,
+        image_ref(IMAGE_NAME),
         "python", "-m", "v2d.droid_slam.lib.download_weights",
         "--output_dir", "/data/weights",
     ]

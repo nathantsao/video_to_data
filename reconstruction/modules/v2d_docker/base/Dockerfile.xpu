@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Shared Intel XPU base image for v2d modules: v2d_base:xpu
+# Build with: python -m v2d.docker.build_base
+#
+# Follows industrial.port-vla-finetune-to-xpu-skill: torch 2.15.0+xpu with its locked Intel
+# runtime set. Never upgrade oneccl / intel-sycl-rt / dpcpp-* individually and never install
+# oneccl_bind_pt. PIP_CONSTRAINT below stops later `pip install` lines from swapping torch.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+
+ARG TORCH_VERSION=2.15.0
+ARG TORCHVISION_VERSION=0.29.2
+ARG PYTHON_VERSION=3.11
+# Optional exact pins for the userspace driver (recipe-validated: compute-runtime 26.35.39758.17).
+# Empty = latest in the PPA. Pin via --build-arg for reproducible builds.
+ARG COMPUTE_RUNTIME_VERSION=
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates gnupg software-properties-common curl \
+    && add-apt-repository -y ppa:kobuk-team/intel-graphics \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libze-intel-gpu1${COMPUTE_RUNTIME_VERSION:+=$COMPUTE_RUNTIME_VERSION} \
+        libze1 intel-opencl-icd clinfo \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg libgl1 libglib2.0-0 git zip wget \
+        libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libglx-mesa0 libosmesa6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python 3.11 venv (matches the CUDA images). `--seed` provides pip so module Dockerfiles'
+# plain `pip install -e ...` lines work unchanged.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# The interpreter must live outside /root: containers run as an arbitrary non-root --user.
+ENV UV_PYTHON_INSTALL_DIR=/opt/python
+RUN uv venv --python ${PYTHON_VERSION} --seed /opt/venv \
+    && chmod -R a+rX /opt/python /opt/venv
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+
+RUN pip install torch==${TORCH_VERSION}+xpu torchvision==${TORCHVISION_VERSION}+xpu \
+        --index-url https://download.pytorch.org/whl/xpu
+
+# Freeze torch and its Intel runtime set so nothing downstream can replace them.
+RUN mkdir -p /etc/v2d \
+    && pip freeze | grep -iE '^(torch|torchvision|pytorch-triton-xpu|intel-|onemkl|dpcpp|mkl|tbb|oneccl|impi-rt|tcmlib|umf)' \
+        > /etc/v2d/constraints.txt \
+    && cat /etc/v2d/constraints.txt
+ENV PIP_CONSTRAINT=/etc/v2d/constraints.txt
+
+# Build-time check is import-only: the build host has no GPU. Run as an unprivileged user
+# because containers are started with --user uid:gid.
+RUN chmod -R a+rX /opt/venv /opt/python /etc/v2d
+USER 65534:65534
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__; print(torch.__version__)"
+
+USER root
+ENV PYOPENGL_PLATFORM=egl
+WORKDIR /app

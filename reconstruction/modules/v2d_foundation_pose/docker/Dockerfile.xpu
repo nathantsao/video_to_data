@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Intel XPU image for v2d_foundation_pose (built by v2d.docker.backend.build_image on xpu hosts).
+#
+# Compared with the CUDA Dockerfile this skips everything that needs CUDA or NVIDIA runtimes:
+#   * nvdiffrast  -> the Intel SYCL build of the nvdiffrast fork (enabling/nvdiffrast, a CudaRaster port),
+#                    used by v2d.rasterize on XPU (auto). Built below with NVDIFFRAST_BACKEND=sycl.
+#   * TensorRT    -> backend nvlabs_pytorch (PyTorch checkpoints); TensorRT raises UnsupportedBackendError
+#   * Warp kernels (erode/bilateral depth) -> lib/depth_filters.py (torch)
+#   * bundlesdf/mycuda, torch_ngp, kaolin -> not on the pose estimation / tracking path
+#   * mycpp (pybind11 + Eigen) -> lib/pose_clustering.py (numpy/torch); no C++ toolchain needed
+#   * pytorch3d CUDA extension -> only pytorch3d.transforms (pure python) is used, so it is
+#     installed without compiling any extension
+# The vendored FoundationPose sources carry in-place `# v2d:` edits that route device selection
+# through v2d.common.device; see lib/FoundationPose/Utils.py.
+# Global ARG: must come before the first FROM so the base stage below can use it.
+ARG BASE_IMAGE=v2d_base:xpu
+
+# Upstream nvdiffrast v0.4.0 with the Intel SYCL port patch applied. A named build context "nvdiffrast"
+# (see build.py) overrides this stage with a local fork checkout.
+FROM alpine/git AS nvdiffrast_clone
+ARG NVDIFFRAST_REPO=https://github.com/NVlabs/nvdiffrast.git
+ARG NVDIFFRAST_REF=v0.4.0
+COPY v2d_foundation_pose/docker/patches/nvdiffrast/ /tmp/nvdiffrast_patches/
+RUN git clone --depth 1 -b "$NVDIFFRAST_REF" "$NVDIFFRAST_REPO" /src \
+    && cd /src && for p in /tmp/nvdiffrast_patches/*.patch; do git apply --verbose "$p"; done
+FROM scratch AS nvdiffrast
+COPY --from=nvdiffrast_clone /src /
+
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 libx11-6 libxrender1 libxext6 libsm6 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV OPENCV_IO_ENABLE_OPENEXR=1
+
+# PIP_CONSTRAINT (set in the base image) keeps torch/torchvision and the Intel runtime frozen.
+RUN pip install --no-cache-dir \
+    "numpy<2" "Pillow<13" \
+    scipy joblib scikit-learn ruamel.yaml pyyaml \
+    trimesh opencv-python imageio open3d transformations \
+    einops kornia pandas psutil matplotlib h5py tqdm omegaconf \
+    pyrender fast_simplification gdown iopath
+
+# oneAPI DPC++ compiler for the nvdiffrast SYCL extension (its runtime is linked; kept in the image).
+RUN apt-get update && apt-get install -y --no-install-recommends wget gpg ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+RUN wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list && \
+    apt-get update && apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp intel-ocloc && \
+    rm -rf /var/lib/apt/lists/*
+
+# nvdiffrast (forward ops + CudaRaster rasterizer) built as the SYCL extension with the oneAPI environment.
+# setvars.sh puts oneAPI's libsycl on LD_LIBRARY_PATH, which breaks torch's bundled libsycl, so the
+# original library path is restored before Python (torch) runs.
+COPY --from=nvdiffrast / /opt/nvdiffrast
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    pip install --no-cache-dir ninja; \
+    NVDIFFRAST_BACKEND=sycl pip install --no-cache-dir --no-build-isolation --no-deps /opt/nvdiffrast \
+    && python -c "import torch, nvdiffrast.torch"'
+
+# pytorch3d: only `pytorch3d.transforms` (pure python) is used. PYTORCH3D_NO_EXTENSION skips the
+# C++/CUDA build; --no-build-isolation lets setup.py see the installed torch; --no-deps stops pip
+# from touching torch.
+ARG PYTORCH3D_REF=v0.7.9
+RUN pip install --no-cache-dir setuptools wheel && \
+    PYTORCH3D_NO_EXTENSION=1 pip install --no-cache-dir --no-build-isolation --no-deps \
+        "git+https://github.com/facebookresearch/pytorch3d.git@${PYTORCH3D_REF}"
+
+COPY v2d_common /workspace/v2d_common
+COPY v2d_mv /workspace/v2d_mv
+COPY v2d_mesh/lib /workspace/v2d_mesh/lib
+COPY v2d_rasterize /workspace/v2d_rasterize
+COPY v2d_foundation_pose/lib /workspace/v2d_foundation_pose/lib
+
+RUN pip install -e "/workspace/v2d_common[io]" \
+    -e "/workspace/v2d_mv[math]" \
+    -e /workspace/v2d_mesh/lib \
+    -e /workspace/v2d_rasterize \
+    -e /workspace/v2d_foundation_pose/lib
+
+# Build-time checks are import-only (no GPU on the build host); XPU builds must keep the XPU torch.
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__" && \
+    python -c "import pytorch3d.transforms, kornia, open3d, transformations, cv2, trimesh; \
+               from v2d.rasterize.lib.torch_raster import TorchRasterizer; \
+               import nvdiffrast.torch; \
+               from v2d.foundation_pose.lib import depth_filters, pose_clustering; \
+               print('foundation_pose imports OK')"

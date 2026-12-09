@@ -22,7 +22,7 @@ from v2d.mv.math.numpy_fn import pose_two_euro_filter
 from v2d.mv.rig import RigConfig
 
 from .fp_utils import draw_posed_3d_box, draw_xyz_axis
-from .backends import DEFAULT_BACKEND, SUPPORTED_BACKENDS
+from .backends import BACKEND_CHOICES, DEFAULT_BACKEND
 from .multiview_tracker import MultiViewTracker, RegistrationFailure
 from .symmetry import (
     DEFAULT_CONTINUOUS_SYMMETRY_STEP_DEG,
@@ -1695,7 +1695,7 @@ if __name__ == "__main__":
         help="Sampling interval for finite continuous symmetry (default: 10 degrees)",
     )
     parser.add_argument("--weights_dir", type=str, required=True)
-    parser.add_argument("--backend", choices=SUPPORTED_BACKENDS, default=None)
+    parser.add_argument("--backend", choices=BACKEND_CHOICES, default=None)
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--scale", type=float, default=None,
                         help="Scale factor for input resolution (e.g. 0.5 for half)")

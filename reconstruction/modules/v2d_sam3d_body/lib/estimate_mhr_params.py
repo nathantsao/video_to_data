@@ -16,13 +16,15 @@ import torch
 from tqdm import tqdm
 
 from v2d.common.datatypes import CameraIntrinsics
+import v2d.common.device as v2d_device
+from v2d.common.device import get_device, synchronize
 from v2d.common.video import FrameSource, get_video_writer
 
 from sam_3d_body import load_sam_3d_body, SAM3DBodyEstimator
 import trimesh
 from v2d.mv.vis.renderer import Renderer
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_device(module="sam3d_body")
 
 PROMPT_SOURCE_MASK = "mask"
 PROMPT_SOURCE_BBOX_FALLBACK = "bbox_fallback"
@@ -335,7 +337,7 @@ def estimate_mhr_params(
 
     # Disable per-frame empty_cache() inside SAM3DBodyEstimator.process_one_image:
     # it forces a full CUDA sync each frame and stalls the pipeline.
-    torch.cuda.empty_cache = lambda: None
+    v2d_device.empty_cache = lambda module=None: None
 
     cam_int_tensor = (
         torch.from_numpy(cam_intrinsics) if cam_intrinsics is not None else None
@@ -399,8 +401,7 @@ def estimate_mhr_params(
                 inference_type="body",
             )
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        synchronize(module="sam3d_body")
         t_start = time.time()
 
         if do_profile:
@@ -415,8 +416,7 @@ def estimate_mhr_params(
         else:
             outputs = _run()
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        synchronize(module="sam3d_body")
         infer_time = time.time() - t_start
 
         assert len(outputs) == bs, f"Expected {bs} outputs, got {len(outputs)}"

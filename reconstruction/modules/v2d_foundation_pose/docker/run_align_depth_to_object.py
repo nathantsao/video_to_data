@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from v2d.docker.container import run_in_container
-from v2d.foundation_pose.docker._config import DEV_PRESERVE_VOLUMES, IMAGE_NAME, MODULES_DIR
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, DEV_PRESERVE_VOLUMES, backend_resolve, IMAGE_NAME, MODULES_DIR
 
 
 def run_align_depth_to_object(
@@ -13,7 +13,7 @@ def run_align_depth_to_object(
     intrinsics_path: str,
     weights_dir: str,
     output_depth_path: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     scale_lo: float = 0.5,
     scale_hi: float = 2.0,
     shift_lo: float = -0.5,
@@ -41,7 +41,7 @@ def run_align_depth_to_object(
         },
         outputs={"output_depth_path": output_depth_path},
         extra_args={
-            "backend":                  backend,
+            "backend":                  backend_resolve(backend),
             "scale_lo":               scale_lo,
             "scale_hi":               scale_hi,
             "shift_lo":               shift_lo,
@@ -71,7 +71,7 @@ if __name__ == "__main__":
     parser.add_argument("--mask_path", required=True)
     parser.add_argument("--intrinsics_path", required=True)
     parser.add_argument("--weights_dir", required=True)
-    parser.add_argument("--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"), default="nvidia_tensorrt")
+    parser.add_argument("--backend", choices=BACKEND_CHOICES, default=None)
     parser.add_argument("--output_depth_path", required=True)
     parser.add_argument("--scale_lo", type=float, default=0.5)
     parser.add_argument("--scale_hi", type=float, default=2.0)

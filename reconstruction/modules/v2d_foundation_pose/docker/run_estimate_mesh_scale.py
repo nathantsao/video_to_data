@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from v2d.docker.container import run_in_container
-from v2d.foundation_pose.docker._config import DEV_PRESERVE_VOLUMES, IMAGE_NAME, MODULES_DIR
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, DEV_PRESERVE_VOLUMES, backend_resolve, cuda_alloc_env, IMAGE_NAME, MODULES_DIR
 
 
 def run_estimate_mesh_scale(
@@ -13,7 +13,7 @@ def run_estimate_mesh_scale(
     intrinsics_path: str,
     weights_dir: str,
     scale_path: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     rescaled_mesh_path: str = None,
     pose_path: str = None,
     lo: float = 0.5,
@@ -47,7 +47,7 @@ def run_estimate_mesh_scale(
         inputs=inputs,
         outputs=outputs,
         extra_args={
-            "backend": backend,
+            "backend": backend_resolve(backend),
             "lo": lo,
             "hi": hi,
             "n_samples": n_samples,
@@ -62,7 +62,7 @@ def run_estimate_mesh_scale(
         gpus=True,
         env={
             "FOUNDATIONPOSE_WEIGHTS_DIR": weights_container,
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            **cuda_alloc_env(),
         },
         extra_volumes=DEV_PRESERVE_VOLUMES if dev else None,
     )
@@ -78,7 +78,7 @@ if __name__ == "__main__":
     parser.add_argument("--mask_path", required=True)
     parser.add_argument("--intrinsics_path", required=True)
     parser.add_argument("--weights_dir", required=True)
-    parser.add_argument("--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"), default="nvidia_tensorrt")
+    parser.add_argument("--backend", choices=BACKEND_CHOICES, default=None)
     parser.add_argument("--scale_path", required=True)
     parser.add_argument("--rescaled_mesh_path", default=None)
     parser.add_argument("--pose_path", default=None)

@@ -1,0 +1,253 @@
+diff --git a/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/gaussian_model.py b/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/gaussian_model.py
+index e288730..f64686b 100755
+--- a/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/gaussian_model.py
++++ b/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/gaussian_model.py
+@@ -2,6 +2,7 @@
+ import torch
+ import numpy as np
+ from plyfile import PlyData, PlyElement
++from sam3d_objects.utils.v2d_device import resolve_device
+ from .general_utils import inverse_sigmoid, strip_symmetric, build_scaling_rotation
+ 
+ 
+@@ -31,6 +32,7 @@ class Gaussian:
+         self.scaling_bias = scaling_bias
+         self.opacity_bias = opacity_bias
+         self.scaling_activation_type = scaling_activation
++        device = resolve_device(device)
+         self.device = device
+         self.aabb = torch.tensor(aabb, dtype=torch.float32, device=device)
+         self.setup_functions()
+@@ -59,12 +61,12 @@ class Gaussian:
+ 
+         self.scale_bias = self.inverse_scaling_activation(
+             torch.tensor(self.scaling_bias)
+-        ).cuda()
+-        self.rots_bias = torch.zeros((4)).cuda()
++        ).to(self.device)
++        self.rots_bias = torch.zeros((4), device=self.device)
+         self.rots_bias[0] = 1
+         self.opacity_bias = self.inverse_opacity_activation(
+             torch.tensor(self.opacity_bias)
+-        ).cuda()
++        ).to(self.device)
+ 
+     @staticmethod
+     def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
+diff --git a/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/general_utils.py b/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/general_utils.py
+index 58e9fb8..4e328a1 100755
+--- a/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/general_utils.py
++++ b/sam3d_objects/model/backbone/tdfy_dit/representations/gaussian/general_utils.py
+@@ -67,7 +67,7 @@ def get_expon_lr_func(
+ 
+ 
+ def strip_lowerdiag(L):
+-    uncertainty = torch.zeros((L.shape[0], 6), dtype=torch.float, device="cuda")
++    uncertainty = torch.zeros((L.shape[0], 6), dtype=torch.float, device=L.device)
+ 
+     uncertainty[:, 0] = L[:, 0, 0]
+     uncertainty[:, 1] = L[:, 0, 1]
+@@ -89,7 +89,7 @@ def build_rotation(r):
+ 
+     q = r / norm[:, None]
+ 
+-    R = torch.zeros((q.size(0), 3, 3), device="cuda")
++    R = torch.zeros((q.size(0), 3, 3), device=q.device)
+ 
+     r = q[:, 0]
+     x = q[:, 1]
+@@ -109,7 +109,7 @@ def build_rotation(r):
+ 
+ 
+ def build_scaling_rotation(s, r):
+-    L = torch.zeros((s.shape[0], 3, 3), dtype=torch.float, device="cuda")
++    L = torch.zeros((s.shape[0], 3, 3), dtype=torch.float, device=s.device)
+     R = build_rotation(r)
+ 
+     L[:, 0, 0] = s[:, 0]
+diff --git a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/cube2mesh.py b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/cube2mesh.py
+index f9580ca..42bdc69 100644
+--- a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/cube2mesh.py
++++ b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/cube2mesh.py
+@@ -4,6 +4,7 @@ from ...modules.sparse import SparseTensor
+ from easydict import EasyDict as edict
+ from .utils_cube import *
+ from .flexicubes.flexicubes import FlexiCubes
++from sam3d_objects.utils.v2d_device import resolve_device
+ 
+ 
+ class MeshExtractResult:
+@@ -57,6 +58,7 @@ class SparseFeatures2Mesh:
+         a model to generate a mesh from sparse features structures using flexicube
+         """
+         super().__init__()
++        device = resolve_device(device)
+         self.device = device
+         self.res = res
+         self.mesh_extractor = FlexiCubes(device=device)
+diff --git a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
+index 583b5e3..1a834fe 100644
+--- a/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
++++ b/sam3d_objects/model/backbone/tdfy_dit/representations/mesh/flexicubes/flexicubes.py
+@@ -15,7 +15,25 @@
+ # limitations under the License.
+ import torch
+ from .tables import *
+-from kaolin.utils.testing import check_tensor
++try:
++    from kaolin.utils.testing import check_tensor
++except ImportError:  # kaolin is not built for XPU; only this shape/dtype check is needed
++    def check_tensor(tensor, shape=None, dtype=None, device=None, throw=True):
++        """Minimal kaolin.utils.testing.check_tensor (None in `shape` is a wildcard)."""
++        ok = True
++        msg = ""
++        if shape is not None:
++            if len(shape) != tensor.dim() or any(
++                s is not None and s != t for s, t in zip(shape, tensor.shape)
++            ):
++                ok, msg = False, f"tensor shape {tuple(tensor.shape)} != expected {shape}"
++        if ok and dtype is not None and tensor.dtype != dtype:
++            ok, msg = False, f"tensor dtype {tensor.dtype} != expected {dtype}"
++        if ok and device is not None and tensor.device.type != str(device).split(":")[0]:
++            ok, msg = False, f"tensor device {tensor.device} != expected {device}"
++        if not ok and throw:
++            raise ValueError(msg)
++        return ok
+ 
+ __all__ = [
+     'FlexiCubes'
+diff --git a/sam3d_objects/pipeline/depth_models/base.py b/sam3d_objects/pipeline/depth_models/base.py
+index e6f919b..606a4b3 100644
+--- a/sam3d_objects/pipeline/depth_models/base.py
++++ b/sam3d_objects/pipeline/depth_models/base.py
+@@ -1,11 +1,12 @@
+ # Copyright (c) Meta Platforms, Inc. and affiliates.
+ import torch
++from sam3d_objects.utils.v2d_device import resolve_device
+ 
+ 
+ class DepthModel:
+     def __init__(self, model, device="cuda"):
+         self.model = model
+-        self.device = torch.device(device)
++        self.device = resolve_device(device)
+         self.model.to(self.device)
+         self.model.eval()
+ 
+diff --git a/sam3d_objects/pipeline/inference_pipeline.py b/sam3d_objects/pipeline/inference_pipeline.py
+index d34d5c2..f5f7465 100644
+--- a/sam3d_objects/pipeline/inference_pipeline.py
++++ b/sam3d_objects/pipeline/inference_pipeline.py
+@@ -4,6 +4,7 @@ import os
+ from tqdm import tqdm
+ import torch
+ from loguru import logger
++from sam3d_objects.utils.v2d_device import resolve_device, autocast as _v2d_autocast
+ from functools import wraps
+ from torch.utils._pytree import tree_map_only
+ 
+@@ -95,11 +96,10 @@ class InferencePipeline:
+         slat_std=SLAT_STD,
+     ):
+         self.rendering_engine = rendering_engine
+-        self.device = torch.device(device)
++        self.device = resolve_device(device)
+         self.compile_model = compile_model
+         logger.info(f"self.device: {self.device}")
+         logger.info(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', None)}")
+-        logger.info(f"Actually using GPU: {torch.cuda.current_device()}")
+         with self.device:
+             self.decode_formats = decode_formats
+             self.pad_size = pad_size
+@@ -271,7 +271,7 @@ class InferencePipeline:
+         model = instantiate(config)
+ 
+         if ckpt_path.endswith(".safetensors"):
+-            state_dict = load_file(ckpt_path, device="cuda")
++            state_dict = load_file(ckpt_path, device="cpu")
+             if state_dict_fn is not None:
+                 state_dict = state_dict_fn(state_dict)
+             model.load_state_dict(state_dict, strict=False)
+@@ -671,7 +671,7 @@ class InferencePipeline:
+         )
+ 
+         with torch.no_grad():
+-            with torch.autocast(device_type="cuda", dtype=self.shape_model_dtype):
++            with _v2d_autocast(self.shape_model_dtype):
+                 if self.is_mm_dit():
+                     latent_shape_dict = {
+                         k: (bs,) + (v.pos_emb.shape[0], v.input_layer.in_features)
+@@ -749,7 +749,7 @@ class InferencePipeline:
+             slat_generator.rescale_t,
+         )
+ 
+-        with torch.autocast(device_type="cuda", dtype=self.dtype):
++        with _v2d_autocast(self.dtype):
+             with torch.no_grad():
+                 condition_args, condition_kwargs = self.get_condition_input(
+                     self.condition_embedders["slat_condition_embedder"],
+diff --git a/sam3d_objects/pipeline/inference_pipeline_pointmap.py b/sam3d_objects/pipeline/inference_pipeline_pointmap.py
+index f557834..a943373 100644
+--- a/sam3d_objects/pipeline/inference_pipeline_pointmap.py
++++ b/sam3d_objects/pipeline/inference_pipeline_pointmap.py
+@@ -8,6 +8,7 @@ import torchvision
+ from loguru import logger
+ from PIL import Image
+ 
++from sam3d_objects.utils.v2d_device import autocast as _v2d_autocast
+ from pytorch3d.renderer import look_at_view_transform
+ from pytorch3d.transforms import Transform3d
+ 
+@@ -267,7 +268,7 @@ class InferencePipelinePointMap(InferencePipeline):
+ 
+         if pointmap is None:
+             with torch.no_grad():
+-                with torch.autocast(device_type="cuda", dtype=self.dtype):
++                with _v2d_autocast(self.dtype):
+                     output = self.depth_model(loaded_image)
+             pointmaps = output["pointmaps"]
+             camera_convention_transform = (
+diff --git a/sam3d_objects/utils/v2d_device.py b/sam3d_objects/utils/v2d_device.py
+new file mode 100644
+index 0000000..4211cb6
+--- /dev/null
++++ b/sam3d_objects/utils/v2d_device.py
+@@ -0,0 +1,38 @@
++# XPU port helper (applied by v2d_sam3d/docker/patches/xpu): resolves the hard-coded "cuda"
++# device defaults of sam3d_objects to the backend selected via v2d.common.device.
++import torch
++
++
++def resolve_device(device=None) -> torch.device:
++    """Map ``None`` / a "cuda" request onto the active accelerator.
++
++    Explicit non-cuda devices pass through. A "cuda" request is honoured when CUDA is
++    usable and V2D_DEVICE does not say otherwise; otherwise the V2D_DEVICE backend is used.
++    """
++    if device is not None:
++        dev = torch.device(device)
++        if dev.type != "cuda":
++            return dev
++        if torch.cuda.is_available() and not _forced_non_cuda():
++            return dev
++    try:
++        from v2d.common.device import get_device
++
++        return get_device()
++    except ImportError:
++        if torch.cuda.is_available():
++            return torch.device("cuda")
++        if hasattr(torch, "xpu") and torch.xpu.is_available():
++            return torch.device("xpu")
++        return torch.device("cpu")
++
++
++def _forced_non_cuda() -> bool:
++    import os
++
++    return os.environ.get("V2D_DEVICE", "auto").lower() in ("xpu", "cpu")
++
++
++def autocast(dtype):
++    """``torch.autocast`` for the active backend (instead of device_type="cuda")."""
++    return torch.autocast(device_type=resolve_device().type, dtype=dtype)

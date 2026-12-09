@@ -1,0 +1,78 @@
+# syntax=docker/dockerfile:1
+# Intel XPU image for DROID-SLAM. No CUDA toolkit: DROID-SLAM and lietorch come from the
+# Intel-enabled forks (branch `port-to-intel`). DROID-SLAM's `droid_backends` extension is
+# built from its SYCL kernels (src/*.sycl), compiled with the oneAPI DPC++ compiler; lietorch SE3 ops on XPU use the SYCL extension lietorch_sycl.
+#
+# The forks are consumed through BuildKit named contexts (see v2d.docker.backend.build_image):
+#   --build-context droid_slam=<enabling/DROID-SLAM> --build-context lietorch=<enabling/lietorch>
+# A named context overrides the same-named stage below. Without a local fork, set
+# DROID_SLAM_REPO / LIETORCH_REPO (and *_REF) to clone one instead.
+ARG BASE_IMAGE=v2d_oneapi:xpu
+
+FROM alpine/git AS droid_slam_clone
+ARG DROID_SLAM_REPO=
+ARG DROID_SLAM_REF=port-to-intel
+RUN if [ -z "$DROID_SLAM_REPO" ]; then \
+        echo "Need the Intel-enabled DROID-SLAM fork: pass --build-context droid_slam=<path> (V2D_DROID_SLAM_SRC / V2D_FORKS_DIR) or --build-arg DROID_SLAM_REPO=<git url>" >&2; exit 1; fi \
+    && git clone --depth 1 -b "$DROID_SLAM_REF" "$DROID_SLAM_REPO" /src
+FROM scratch AS droid_slam
+COPY --from=droid_slam_clone /src /
+
+FROM alpine/git AS lietorch_clone
+ARG LIETORCH_REPO=
+ARG LIETORCH_REF=port-to-intel
+RUN if [ -z "$LIETORCH_REPO" ]; then \
+        echo "Need the Intel-enabled lietorch fork: pass --build-context lietorch=<path> (V2D_LIETORCH_SRC / V2D_FORKS_DIR) or --build-arg LIETORCH_REPO=<git url>" >&2; exit 1; fi \
+    && git clone --depth 1 -b "$LIETORCH_REF" "$LIETORCH_REPO" /src
+FROM scratch AS lietorch
+COPY --from=lietorch_clone /src /
+
+FROM ${BASE_IMAGE}
+ARG V2D_BACKEND=xpu
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+# PIP_CONSTRAINT (from the base image) keeps XPU torch; numpy<2 matches DROID-SLAM's era of code.
+RUN pip install --no-cache-dir \
+    "numpy<2" \
+    scipy \
+    opencv-python-headless \
+    "Pillow<13" \
+    pyyaml \
+    tqdm \
+    matplotlib \
+    einops \
+    evo \
+    gdown
+
+# lietorch source; built with the SYCL SE3 ops below (no CUDA).
+COPY --from=lietorch / /opt/lietorch
+
+# DROID-SLAM: used in place from PYTHONPATH as in the CUDA image. `droid_backends` is built below from the
+# SYCL kernels (same module name and inference API as the CUDA build).
+COPY --from=droid_slam / /opt/droid-slam
+ENV PYTHONPATH=/opt/droid-slam:/opt/droid-slam/droid_slam
+
+# The oneAPI DPC++ compiler for the SYCL extension comes from the base (v2d_oneapi:xpu).
+
+# Build droid_backends (BA, corr, altcorr, projmap, iproj, frame_distance, depth_filter) in place in the fork tree.
+# setvars.sh puts oneAPI's libsycl on LD_LIBRARY_PATH, which breaks torch's bundled libsycl,
+# so the original library path is restored before Python (torch) runs.
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    pip install --no-cache-dir ninja; \
+    cd /opt/droid-slam && DROID_BACKEND=sycl python setup.py build_ext --inplace \
+    && python -c "import torch, droid_backends"'
+
+# lietorch with the SYCL SE3 ops (lietorch_sycl), built with the same oneAPI environment.
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    LIETORCH_NO_EXT=1 LIETORCH_SYCL=1 pip install --no-cache-dir --no-build-isolation --no-deps /opt/lietorch \
+    && python -c "import torch, lietorch_sycl"'
+
+COPY . /workspace
+RUN pip install -e /workspace/v2d_common -e /workspace/v2d_droid_slam/lib
+
+# Build-time checks are import-only (no GPU on the build host).
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__" \
+    && python -c "import lietorch, droid_backends"

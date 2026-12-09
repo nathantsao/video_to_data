@@ -19,6 +19,7 @@ from collections import defaultdict
 from transformations import *
 from collections import OrderedDict
 import ruamel.yaml
+from v2d.common.device import get_device
 yaml = ruamel.yaml.YAML()
 code_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(code_dir)
@@ -83,7 +84,8 @@ def set_logging_format(level=logging.INFO):
 set_logging_format()
 
 
-def make_mesh_tensors(mesh, device='cuda', max_tex_size=None):
+def make_mesh_tensors(mesh, device=None, max_tex_size=None):
+  device = get_device(module='cari4d') if device is None else device
   mesh_tensors = {}
   if isinstance(mesh.visual, trimesh.visual.texture.TextureVisuals) and mesh.visual.material.image is not None:
     img = np.array(mesh.visual.material.image.convert('RGB'))
@@ -131,7 +133,7 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
     if context == 'gl':
       glctx = dr.RasterizeGLContext()
     elif context=='cuda':
-      glctx = dr.RasterizeCudaContext()
+      glctx = dr.RasterizeCudaContext(str(get_device(module='cari4d')))
     else:
       raise NotImplementedError
     logging.info("created context")
@@ -148,7 +150,7 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
   if pos.ndim not in (2, 3):
     raise ValueError(f'Mesh positions must have shape [V,3] or [B,V,3], got {tuple(pos.shape)}')
 
-  ob_in_glcams = torch.tensor(glcam_in_cvcam, device='cuda', dtype=torch.float)[None]@ob_in_cams
+  ob_in_glcams = torch.tensor(glcam_in_cvcam, device=get_device(module='cari4d'), dtype=torch.float)[None]@ob_in_cams
   if projection_mat is None:
     if len(K.shape) == 2:
       projection_mat = projection_matrix_from_intrinsics(K, height=H, width=W, znear=0.001, zfar=100)
@@ -159,7 +161,7 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
     else:
       raise NotImplementedError
 
-  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device='cuda', dtype=torch.float)
+  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device=get_device(module='cari4d'), dtype=torch.float)
   mtx = projection_mat@ob_in_glcams # (1, 4, 4)@(B, 4, 4) -> (B, 4, 4)
   if output_size is None:
     output_size = np.asarray([H,W])
@@ -172,7 +174,7 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
     t = H-bbox2d[:,1]
     r = bbox2d[:,2]
     b = H-bbox2d[:,3]
-    tf = torch.eye(4, dtype=torch.float, device='cuda').reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
+    tf = torch.eye(4, dtype=torch.float, device=get_device(module='cari4d')).reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
     tf[:,0,0] = W/(r-l)
     tf[:,1,1] = H/(t-b)
     tf[:,3,0] = (W-r-l)/(r-l)
@@ -206,15 +208,15 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
 
   if use_light:
     if light_dir is not None:
-      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device='cuda')
+      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device=get_device(module='cari4d'))
     else:
-      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device='cuda').reshape(1,1,3) - pts_cam
+      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device=get_device(module='cari4d')).reshape(1,1,3) - pts_cam
     diffuse_intensity = (F.normalize(vnormals_cam, dim=-1) * F.normalize(light_dir_neg, dim=-1)).sum(dim=-1).clip(0, 1)[...,None]
     diffuse_intensity_map, _ = dr.interpolate(diffuse_intensity, rast_out, pos_idx)  # (N_pose, H, W, 1)
     if light_color is None:
       light_color = color
     else:
-      light_color = torch.as_tensor(light_color, device='cuda', dtype=torch.float)
+      light_color = torch.as_tensor(light_color, device=get_device(module='cari4d'), dtype=torch.float)
     color = color*w_ambient + diffuse_intensity_map*light_color*w_diffuse
 
   color = color.clip(0,1)
@@ -244,9 +246,9 @@ def nvdiff_rasterize(glctx, mesh_tensors, pos_clip, render_size):
 
 def nvdiff_color_depth_render(Krois, glctx, mesh_tensors, render_size, pts_cam, depth_only=False):
   "render both color and depth"
-  ob_in_glcams = torch.tensor(glcam_in_cvcam, device='cuda', dtype=torch.float)[None].repeat(len(Krois), 1, 1)
+  ob_in_glcams = torch.tensor(glcam_in_cvcam, device=get_device(module='cari4d'), dtype=torch.float)[None].repeat(len(Krois), 1, 1)
   projs = [projection_matrix_from_intrinsics(x, height=render_size[0], width=render_size[1], znear=0.001, zfar=100) for x in Krois]
-  projection_mat = torch.as_tensor(np.stack(projs, axis=0).reshape(-1, 4, 4), device='cuda', dtype=torch.float)
+  projection_mat = torch.as_tensor(np.stack(projs, axis=0).reshape(-1, 4, 4), device=get_device(module='cari4d'), dtype=torch.float)
   mtx = projection_mat @ ob_in_glcams  # (1, 4, 4)@(B, 4, 4) -> (B, 4, 4)
   pos_homo = to_homo_torch(pts_cam)
   pos_clip = (mtx[:, None] @ pos_homo[..., None])[..., 0] # (B, N, 4)
@@ -368,13 +370,14 @@ if wp is not None:
     if sum_weight>0 and num_valid>0:
       out[h,w] = sum/sum_weight
 
-  def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+  def _bilateral_filter_depth_warp(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+    wp_device = _warp_device(device)
     if isinstance(depth, np.ndarray):
-      depth_wp = wp.array(depth, dtype=float, device=device)
+      depth_wp = wp.array(depth, dtype=float, device=wp_device)
     else:
       depth_wp = wp.from_torch(depth)
-    out_wp = wp.zeros(depth.shape, dtype=float, device=device)
-    wp.launch(kernel=bilateral_filter_depth_kernel, device=device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, zfar, sigmaD, sigmaR])
+    out_wp = wp.zeros(depth.shape, dtype=float, device=wp_device)
+    wp.launch(kernel=bilateral_filter_depth_kernel, device=wp_device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, zfar, sigmaD, sigmaR])
     depth_out = wp.to_torch(out_wp)
 
     if isinstance(depth, np.ndarray):
@@ -410,16 +413,95 @@ if wp is not None:
       out[h,w] = d_ori
 
 
-  def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+  def _erode_depth_warp(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+    wp_device = _warp_device(device)
     depth_wp = wp.from_torch(torch.as_tensor(depth, dtype=torch.float, device=device))
-    out_wp = wp.zeros(depth.shape, dtype=float, device=device)
-    wp.launch(kernel=erode_depth_kernel, device=device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, depth_diff_thres, ratio_thres, zfar],)
+    out_wp = wp.zeros(depth.shape, dtype=float, device=wp_device)
+    wp.launch(kernel=erode_depth_kernel, device=wp_device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, depth_diff_thres, ratio_thres, zfar],)
     depth_out = wp.to_torch(out_wp)
 
     if isinstance(depth, np.ndarray):
       depth_out = depth_out.data.cpu().numpy()
     return depth_out
 
+
+def _shifted_windows(plane, radius, fill):
+  height, width = plane.shape
+  padded = F.pad(plane[None, None], (radius, radius, radius, radius), value=fill)[0, 0]
+  for dy in range(-radius, radius + 1):
+    for dx in range(-radius, radius + 1):
+      yield dy, dx, padded[radius + dy : radius + dy + height, radius + dx : radius + dx + width]
+
+
+def _erode_depth_torch(depth, radius, depth_diff_thres, ratio_thres, zfar):
+  ones = torch.ones_like(depth)
+  bad = torch.zeros_like(depth)
+  total = torch.zeros_like(depth)
+  windows = zip(_shifted_windows(depth, radius, 0.0), _shifted_windows(ones, radius, 0.0))
+  for (_, _, cur), (_, _, in_bounds) in windows:
+    is_bad = (cur < 0.001) | (cur >= zfar) | ((cur - depth).abs() > depth_diff_thres)
+    bad += (is_bad & (in_bounds > 0)).to(depth.dtype)
+    total += in_bounds
+  return torch.where(bad / total > ratio_thres, torch.zeros_like(depth), depth)
+
+
+def _bilateral_filter_depth_torch(depth, radius, zfar, sigma_d, sigma_r):
+  count = torch.zeros_like(depth)
+  total = torch.zeros_like(depth)
+  for _, _, cur in _shifted_windows(depth, radius, 0.0):
+    valid = (cur >= 0.001) & (cur < zfar)
+    count += valid.to(depth.dtype)
+    total += torch.where(valid, cur, torch.zeros_like(cur))
+  mean = total / count.clamp(min=1.0)
+  weight_sum = torch.zeros_like(depth)
+  value_sum = torch.zeros_like(depth)
+  for dy, dx, cur in _shifted_windows(depth, radius, 0.0):
+    use = (cur >= 0.001) & (cur < zfar) & ((cur - mean).abs() < 0.01)
+    weight = torch.exp(
+      -float(dx * dx + dy * dy) / (2.0 * sigma_d * sigma_d)
+      - (depth - cur) * (depth - cur) / (2.0 * sigma_r * sigma_r)
+    )
+    weight = torch.where(use, weight, torch.zeros_like(weight))
+    weight_sum += weight
+    value_sum += weight * cur
+  ok = (weight_sum > 0) & (count > 0)
+  return torch.where(ok, value_sum / weight_sum.clamp(min=1e-30), torch.zeros_like(depth))
+
+
+def _depth_filter_device(device):
+  return torch.device(device) if device is not None else get_device(module='cari4d')
+
+
+@lru_cache(maxsize=1)
+def _warp_sycl_ready():
+  return wp is not None and any(d.is_sycl for d in wp.get_devices())
+
+
+def _warp_device(device):
+  device = torch.device(device)
+  return wp.device_from_torch(device) if device.type == 'xpu' else str(device)
+
+
+def _warp_dispatch(device):
+  return (device.type == 'cuda' and wp is not None) or (device.type == 'xpu' and _warp_sycl_ready())
+
+
+def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device=None):
+  device = _depth_filter_device(device)
+  if _warp_dispatch(device):
+    return _erode_depth_warp(depth, radius=radius, depth_diff_thres=depth_diff_thres, ratio_thres=ratio_thres, zfar=zfar, device=device)
+  depth_t = torch.as_tensor(depth, dtype=torch.float, device=device)
+  depth_out = _erode_depth_torch(depth_t, radius, depth_diff_thres, ratio_thres, zfar)
+  return depth_out.cpu().numpy() if isinstance(depth, np.ndarray) else depth_out
+
+
+def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device=None):
+  device = _depth_filter_device(device)
+  if _warp_dispatch(device):
+    return _bilateral_filter_depth_warp(depth, radius=radius, zfar=zfar, sigmaD=sigmaD, sigmaR=sigmaR, device=device)
+  depth_t = torch.as_tensor(depth, dtype=torch.float, device=device)
+  depth_out = _bilateral_filter_depth_torch(depth_t, radius, zfar, sigmaD, sigmaR)
+  return depth_out.cpu().numpy() if isinstance(depth, np.ndarray) else depth_out
 
 
 @lru_cache(maxsize=16)
@@ -456,8 +538,8 @@ def depth2xyzmap_batch(depths, Ks, zfar):
   invalid_mask = (depths<0.001) | (depths>zfar)
   H,W = depths.shape[-2:]
   vs,us = torch.meshgrid(torch.arange(0,H),torch.arange(0,W), indexing='ij')
-  vs = vs.reshape(-1).float().cuda()[None].expand(bs,-1)
-  us = us.reshape(-1).float().cuda()[None].expand(bs,-1)
+  vs = vs.reshape(-1).float().to(depths.device)[None].expand(bs,-1)
+  us = us.reshape(-1).float().to(depths.device)[None].expand(bs,-1)
   zs = depths.reshape(bs,-1)
   Ks = Ks[:,None].expand(bs,zs.shape[-1],3,3)
   xs = (us-Ks[...,0,2])*zs/Ks[...,0,0]  #(B,N)

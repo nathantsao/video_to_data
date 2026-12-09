@@ -364,10 +364,25 @@ def _export_camera_space_tracks(
         chunk_dir = os.path.join(seq_folder, "cam_space", str(hand_idx))
         if not os.path.isdir(chunk_dir):
             continue
-        for chunk_i, path in enumerate(sorted(glob.glob(os.path.join(chunk_dir, "*.json")))):
+        # Chunk files are named "<start>_<end>.json" and carry the chunk's frames only by
+        # name. Match each file to its frame list by start frame, not by list position:
+        # the in-memory chunk list is not guaranteed to be in frame order.
+        chunk_by_start = {
+            int(np.asarray(c).reshape(-1)[0]): [int(f) for f in np.asarray(c).reshape(-1)]
+            for c in chunks[hand_idx]
+            if len(np.asarray(c).reshape(-1)) > 0
+        }
+        chunk_paths = sorted(
+            glob.glob(os.path.join(chunk_dir, "*.json")),
+            key=lambda p: int(os.path.basename(p).split("_")[0]),
+        )
+        for path in chunk_paths:
+            chunk_start = int(os.path.basename(path).split("_")[0])
+            if chunk_start not in chunk_by_start:
+                raise RuntimeError(f"HaWoR chunk {os.path.basename(path)} has no matching frame chunk")
+            frames = chunk_by_start[chunk_start]
             with open(path) as f:
                 data = json.load(f)
-            frames = [int(f) for f in np.asarray(chunks[hand_idx][chunk_i]).reshape(-1)]
             root_rot = _as_time_array(data["init_root_orient"])
             hand_rot = _as_time_array(data["init_hand_pose"])
             trans = _as_time_array(data["init_trans"])
@@ -408,6 +423,16 @@ def _export_camera_space_tracks(
                     json.dump(rec, f, indent=2)
     _write_export_metadata(hand_tracks_dir, focal_length, left_id, right_id, start_idx, end_idx)
 
+
+
+def _allow_checkpoint_globals() -> None:
+    """Load the official HaWoR checkpoints under torch>=2.6.
+
+    torch.load defaults to weights_only=True, which rejects the omegaconf
+    configs pickled in the release checkpoints. Only the official HaWoR
+    release is loaded here, so force the pre-2.6 unpickling behaviour.
+    """
+    os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
 
 def _patch_renderer_mask_fallback() -> None:
@@ -506,6 +531,7 @@ def run_hawor(
     if _HAWOR_ROOT not in sys.path:
         sys.path.insert(0, _HAWOR_ROOT)
     from demo import detect_track_video, hawor_infiller, hawor_motion_estimation, hawor_slam
+    _allow_checkpoint_globals()
     _patch_renderer_mask_fallback()
 
     video = os.path.abspath(video)
@@ -552,8 +578,10 @@ def run_hawor(
     finally:
         os.chdir(prev_cwd)
 
+    # Read the chunk map from disk: the in-memory object returned on the cached motion path
+    # does not match the chunk files one-to-one, so the export reshape fails on it.
     _export_camera_space_tracks(
-        seq_folder, hand_tracks_dir, float(est_focal), left_id, right_id, start_idx, end_idx, frame_chunks_all
+        seq_folder, hand_tracks_dir, float(est_focal), left_id, right_id, start_idx, end_idx, None
     )
 
 

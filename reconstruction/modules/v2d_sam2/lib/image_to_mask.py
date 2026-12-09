@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from v2d.common.device import get_device
 from v2d.sam2.lib.datatypes import Sam2Prompts
 
 
@@ -48,7 +49,7 @@ def _build_predictor(checkpoint_dir):
     with open(ckpt_path, "rb") as f:
         state_dict = torch.load(f, map_location="cpu")
     model.load_state_dict(state_dict["model"], strict=True)
-    model = model.to("cuda").eval()
+    model = model.to(get_device()).eval()
 
     return SAM2ImagePredictor(model)
 

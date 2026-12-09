@@ -2,19 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 import subprocess
 import os
+from v2d.docker.backend import docker_accelerator_args, image_ref
 from v2d.grounding_dino.docker._config import IMAGE_NAME, MODULES_DIR
 
 
 def run_shell(dev: bool = False) -> None:
     cmd = [
         "docker", "run", "-it", "--rm",
-        "--gpus", "all",
+        *docker_accelerator_args(IMAGE_NAME),
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-e", "HOME=/tmp",
     ]
     if dev:
         cmd += ["-v", f"{MODULES_DIR}:/workspace"]
-    cmd += [IMAGE_NAME, "bash"]
+    cmd += [image_ref(IMAGE_NAME), "bash"]
     subprocess.run(cmd, check=True)
 
 

@@ -29,7 +29,9 @@ from scipy.spatial.transform import Rotation as _Rotation
 
 from v2d.common.datatypes import CameraIntrinsics, DepthImage, Mask, Transform3d
 from v2d.common.datatypes import Image as V2dImage
+from v2d.common.device import empty_cache, get_device
 from v2d.mesh.lib.mesh import Mesh
+from v2d.rasterize.lib.rasterizer import rasterizer_create
 from v2d.foundation_pose.lib.backends import DEFAULT_BACKEND, create_predictor_backend
 
 _FP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'FoundationPose')
@@ -37,7 +39,6 @@ sys.path.insert(0, _FP_DIR)
 
 from estimater import FoundationPose  # noqa: E402
 from Utils import nvdiffrast_render, erode_depth, bilateral_filter_depth, depth2xyzmap_batch  # noqa: E402
-import nvdiffrast.torch as dr  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ class FoundationPoseTracker:
         self._scorer = predictor_backend.scorer
         self._refiner = predictor_backend.refiner
         self.runtime_info = predictor_backend.runtime_info
-        self._glctx = dr.RasterizeCudaContext()
+        self._glctx = rasterizer_create()
         self._original_mesh = mesh
         self._mesh = mesh
         self._current_scale = 1.0
@@ -278,10 +279,10 @@ class FoundationPoseTracker:
         K = intrinsics.to_matrix()
 
         # Depth preprocessing — mirrors _est.track_one internals
-        depth_t = torch.as_tensor(depth.depth, device='cuda', dtype=torch.float)
-        depth_t = erode_depth(depth_t, radius=2, device='cuda')
-        depth_t = bilateral_filter_depth(depth_t, radius=2, device='cuda')
-        K_t = torch.as_tensor(K, device='cuda', dtype=torch.float)
+        depth_t = torch.as_tensor(depth.depth, device=get_device(), dtype=torch.float)
+        depth_t = erode_depth(depth_t, radius=2, device=get_device())
+        depth_t = bilateral_filter_depth(depth_t, radius=2, device=get_device())
+        K_t = torch.as_tensor(K, device=get_device(), dtype=torch.float)
         xyz_map = depth2xyzmap_batch(depth_t[None], K_t[None], zfar=np.inf)[0]
 
         # 1. Propagate: perturb each particle
@@ -323,7 +324,7 @@ class FoundationPoseTracker:
 
         if mask is not None and mask_iou_weight > 0.0:
             # Batch render all N refined particles — one GPU call
-            pose_batch = torch.as_tensor(refined_np, device='cuda', dtype=torch.float)
+            pose_batch = torch.as_tensor(refined_np, device=get_device(), dtype=torch.float)
             with torch.no_grad():
                 _, rendered_depths, _ = nvdiffrast_render(
                     K, intrinsics.height, intrinsics.width, pose_batch,
@@ -358,7 +359,7 @@ class FoundationPoseTracker:
         # 6. Keep pose_last = best particle (maintains reset_to_pose compatibility)
         best_idx = int(self._weights.argmax())
         self._est.pose_last = torch.as_tensor(
-            self._particles[best_idx], device='cuda', dtype=torch.float
+            self._particles[best_idx], device=get_device(), dtype=torch.float
         )
 
         # 7. Return weighted mean as Transform3d
@@ -375,7 +376,7 @@ class FoundationPoseTracker:
         """Render the mesh at `pose` and return IoU with the observed mask."""
         K = intrinsics.to_matrix()
         H, W = intrinsics.height, intrinsics.width
-        pose_mat = torch.as_tensor(pose.to_matrix()[None], device='cuda', dtype=torch.float)
+        pose_mat = torch.as_tensor(pose.to_matrix()[None], device=get_device(), dtype=torch.float)
 
         with torch.no_grad():
             _, rendered_depth, _ = nvdiffrast_render(
@@ -398,8 +399,8 @@ class FoundationPoseTracker:
         pose is in the caller's frame (with get_tf_to_centered_mesh applied), but
         pose_last must be stored in the pre-centering frame that track_one expects.
         """
-        torch.cuda.empty_cache()
-        matrix = torch.as_tensor(pose.to_matrix(), device='cuda', dtype=torch.float)
+        empty_cache()
+        matrix = torch.as_tensor(pose.to_matrix(), device=get_device(), dtype=torch.float)
         tf_to_center = self._est.get_tf_to_centered_mesh()
         self._est.pose_last = matrix @ torch.linalg.inv(tf_to_center)
         self._particles = None
@@ -499,7 +500,7 @@ class FoundationPoseTracker:
         """
         K = intrinsics.to_matrix()
         H, W = intrinsics.height, intrinsics.width
-        pose_mat = torch.as_tensor(pose.to_matrix()[None], device='cuda', dtype=torch.float)
+        pose_mat = torch.as_tensor(pose.to_matrix()[None], device=get_device(), dtype=torch.float)
 
         with torch.no_grad():
             _, rendered_depth, _ = nvdiffrast_render(

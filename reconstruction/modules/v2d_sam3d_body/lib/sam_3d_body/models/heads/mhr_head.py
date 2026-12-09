@@ -8,6 +8,8 @@ import roma
 import torch
 import torch.nn as nn
 
+from v2d.common.device import get_device
+
 from ..modules import rot6d_to_rotmat
 from ..modules.mhr_utils import (
     compact_cont_to_model_params_body,
@@ -107,13 +109,13 @@ class MHRHead(nn.Module):
         # Load MHR itself
         if MOMENTUM_ENABLED:
             self.mhr = MHR.from_files(
-                device=torch.device("cuda" if torch.cuda.is_available() else "cpu"),
+                device=get_device(module="sam3d_body"),
                 lod=1,
             )
         else:
             self.mhr = torch.jit.load(
                 mhr_model_path,
-                map_location=("cuda" if torch.cuda.is_available() else "cpu"),
+                map_location=get_device(module="sam3d_body"),
             )
 
         for param in self.mhr.parameters():

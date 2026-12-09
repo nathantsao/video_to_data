@@ -1,0 +1,3657 @@
+diff --git a/csrc/common/common.h b/csrc/common/common.h
+index 01ecf9f..2bf11fd 100644
+--- a/csrc/common/common.h
++++ b/csrc/common/common.h
+@@ -7,14 +7,18 @@
+ // license agreement from NVIDIA CORPORATION is strictly prohibited.
+ 
+ #pragma once
++#ifndef NVDR_SYCL
+ #include <cuda.h>
++#endif
+ #include <stdint.h>
+ 
+ //------------------------------------------------------------------------
+-// C++ helper function prototypes.
++// C++ helper function prototypes (CUDA launch configuration).
+ 
++#ifndef NVDR_SYCL
+ dim3 getLaunchBlockSize(int maxWidth, int maxHeight, int width, int height);
+ dim3 getLaunchGridSize(dim3 blockSize, int width, int height, int depth);
++#endif
+ 
+ //------------------------------------------------------------------------
+ // The rest is CUDA device code specific stuff.
+diff --git a/csrc/common/cudaraster/impl/Defs.hpp b/csrc/common/cudaraster/impl/Defs.hpp
+index 7aa7774..ce5702f 100644
+--- a/csrc/common/cudaraster/impl/Defs.hpp
++++ b/csrc/common/cudaraster/impl/Defs.hpp
+@@ -7,7 +7,9 @@
+ // license agreement from NVIDIA CORPORATION is strictly prohibited.
+ 
+ #pragma once
++#ifndef NVDR_SYCL
+ #include <cuda_runtime.h>
++#endif
+ #include <cstdint>
+ 
+ namespace CR
+diff --git a/csrc/common/cudaraster/sycl/PORT_STATUS.md b/csrc/common/cudaraster/sycl/PORT_STATUS.md
+new file mode 100644
+index 0000000..9e20d73
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/PORT_STATUS.md
+@@ -0,0 +1,25 @@
++# CudaRaster SYCL port: status
++
++Target: CUDA-aligned output of rasterize (triangle id, barycentrics, z/w), sub-group size 32 (CUDA warp).
++
++## Status
++- Builds with `NVDIFFRAST_BACKEND=sycl` (oneAPI icpx, Arc Pro B70) and runs on XPU.
++- All stages ported: triangle setup, bin, coarse, fine, shader (barycentrics / z / ids). Host driver mirrors
++  RasterImpl (atomics readback, buffer retry on overflow, viewport tiling, image params embedded for the first 32
++  images and in a device buffer beyond that).
++- Python: `RasterizeCudaContext` picks the XPU device module when given an XPU device (or when no CUDA is present).
++- Tests (`tests/test_rasterize_sycl.py`): float64 numpy reference; instance and batched modes; range == instance;
++  non tile-multiple and multi-bin viewports; degenerate/outside-frustum inputs.
++
++## Results (Arc Pro B70, 160x160 view, 160k-face mesh)
++- Triangle-id agreement with torch_raster on covered pixels: ~80% on the dense mesh, ~94% on a 10k mesh.
++  On the 160k mesh 97.8% of mismatched pixels have a depth gap under 1e-4 (median 6e-8), i.e. depth ties resolved
++  in a different order; the remaining ~2% are not yet explained. Flipping the image vertically drops agreement to
++  <1% on the 10k mesh, so the row convention matches.
++- Timing: N=1 1.1 ms (torch_raster 3.9 ms); N=252 194 ms (torch_raster 249 ms).
++
++## Known limits / risks
++- Depth peeling, mipmapped texture, cube maps, antialias/backward (not ported; forward only).
++- No CUDA hardware here: bit-exact CUDA parity is unverified. PTX packed-op semantics are inferred from the ISA
++  (sign-extension of .h0/.h1 for s32 types); FMA contraction may differ in the last ulp.
++- The cover8x8 LUT path is not yet cross-checked against `cover8x8_exact_noLUT` by a dedicated unit test.
+diff --git a/csrc/common/cudaraster/sycl/cr_cover.h b/csrc/common/cudaraster/sycl/cr_cover.h
+new file mode 100644
+index 0000000..7810030
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_cover.h
+@@ -0,0 +1,143 @@
++// SYCL port of the 8x8 coverage helpers in Util.inl: LUT setup, the LUT-based exact coverage used by the fine
++// stage, and the LUT-free reference (exact_noLUT) used to test the LUT path.
++
++#pragma once
++#include <cstring>
++#include "cr_util.h"
++
++namespace CR
++{
++
++// Lookup-table setup. Called cooperatively by all threads of the work-group.
++inline void cover8x8_setupLUT(U32 tid, U32 nthreads, U64* lut)
++{
++    for (S32 lutIdx = (S32)tid; lutIdx < CR_COVER8X8_LUT_SIZE; lutIdx += (S32)nthreads)
++    {
++        int half       = (lutIdx < (12 << 5)) ? 0 : 1;
++        int yint       = (lutIdx >> 5) - half * 12 - 3;
++        U32 shape      = ((lutIdx >> 2) & 7) << (31 - 2);
++        S32 slctSwapXY = lutIdx << (31 - 1);
++        S32 slctNegX   = lutIdx << (31 - 0);
++        S32 slctCompl  = slctSwapXY ^ slctNegX;
++        U64 mask = 0;
++        int xlo = half * 4;
++        int xhi = xlo + 4;
++        for (int x = xlo; x < xhi; x++)
++        {
++            int ylo = slct(0, sycl::max(yint, 0), slctCompl);
++            int yhi = slct(sycl::min(yint, 8), 8, slctCompl);
++            for (int y = ylo; y < yhi; y++)
++            {
++                int xx = slct(x, y, slctSwapXY);
++                int yy = slct(y, x, slctSwapXY);
++                xx = slct(xx, 7 - xx, slctNegX);
++                mask |= (U64)1 << (xx + yy * 8);
++            }
++            yint += (int)(shape >> 31);
++            shape <<= 1;
++        }
++        lut[lutIdx] = mask;
++    }
++}
++
++// Byte-addressed load of one 64-bit LUT entry (the CUDA code addresses the LUT in bytes).
++inline U64 lutLoad(const U64* lut, U32 byteOfs)
++{
++    // Assemble the 8 bytes little-endian (same value as memcpy on little-endian hardware). Device code
++    // cannot call libc memcpy, and the byte offset is not necessarily 8-byte aligned.
++    const U8* src = (const U8*)lut + byteOfs;
++    U64 v = 0;
++    for (int i = 0; i < 8; i++)
++        v |= (U64)src[i] << (8 * i);
++    return v;
++}
++
++inline U64 cover8x8_lookupMask(S64 yinit, U32 yinc, U32 flips, const U64* lut)
++{
++    // First half.
++    U32 yfrac = getLo((U64)yinit);
++    U32 shape = (U32)add_clamp_0_x((S32)getHi((U64)yinit) + 4, 0, 11);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    U32 oct = flips & ((1u << CR_FLIPBIT_FLIP_X) | (1u << CR_FLIPBIT_SWAP_XY));
++    U64 mask = lutLoad(lut, oct + (shape << 5));
++
++    // Second half.
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    shape = (U32)add_clamp_0_x((S32)getHi((U64)yinit) + 4, popc(shape & 15), 11);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    add_add_carry(yfrac, yfrac, yinc, shape, shape, shape);
++    mask |= lutLoad(lut, oct + (shape << 5) + (12 << 8));
++
++    return (flips >= (1u << CR_FLIPBIT_COMPL)) ? ~mask : mask;
++}
++
++inline U64 cover8x8_exact_fast(S32 ox, S32 oy, S32 dx, S32 dy, U32 flips, const U64* lut)
++{
++    const F32 yinitBias  = (F32)(1 << (31 - CR_MAXVIEWPORT_LOG2 - CR_SUBPIXEL_LOG2 * 2));
++    const F32 yinitScale = (F32)(1 << (32 - CR_SUBPIXEL_LOG2));
++    const F32 yincScale  = 65536.0f * 65536.0f;
++    const S32 slctFlipY  = (S32)(flips << (31 - CR_FLIPBIT_FLIP_Y));
++    const S32 slctFlipX  = (S32)(flips << (31 - CR_FLIPBIT_FLIP_X));
++    const S32 slctSwapXY = (S32)(flips << (31 - CR_FLIPBIT_SWAP_XY));
++
++    // Evaluate the cross product.
++    S32 t = ox * dy - oy * dx;
++    F32 det = (F32)slct(t, t - dy * (7 << CR_SUBPIXEL_LOG2), slctFlipX);
++    if (flips >= (1u << CR_FLIPBIT_COMPL))
++        det = -det;
++
++    // Represent Y as a function of X.
++    F32 xrcp  = 1.0f / (F32)sycl::abs(slct(dx, dy, slctSwapXY));
++    F32 yzero = det * yinitScale * xrcp + yinitBias;
++    S64 yinit = f32_to_s64(slct(yzero, -yzero, slctFlipY));
++    U32 yinc  = f32_to_u32_sat((F32)sycl::abs(slct(dy, dx, slctSwapXY)) * xrcp * yincScale);
++
++    return cover8x8_lookupMask(yinit, yinc, flips, lut);
++}
++
++inline U64 cover8x8_generateMask_noLUT(S32 curr, S32 dx, S32 dy)
++{
++    curr += (dx - dy) * (7 << CR_SUBPIXEL_LOG2);
++    S32 stepX = dy << (CR_SUBPIXEL_LOG2 + 1);
++    S32 stepYorig = -dx - dy * 7;
++    S32 stepY = stepYorig << (CR_SUBPIXEL_LOG2 + 1);
++    U32 hi = isetge(curr, 0);
++    U32 frac = (U32)curr + (U32)curr;
++    for (int i = 62; i >= 32; i--)
++        add_add_carry(frac, frac, (U32)(((i & 7) == 7) ? stepY : stepX), hi, hi, hi);
++    U32 lo = 0;
++    for (int i = 31; i >= 0; i--)
++        add_add_carry(frac, frac, (U32)(((i & 7) == 7) ? stepY : stepX), lo, lo, lo);
++    lo ^= lo >> 1,  hi ^= hi >> 1;
++    lo ^= lo >> 2,  hi ^= hi >> 2;
++    lo ^= lo >> 4,  hi ^= hi >> 4;
++    lo ^= lo >> 8,  hi ^= hi >> 8;
++    lo ^= lo >> 16, hi ^= hi >> 16;
++    if (dy < 0)
++    {
++        lo ^= 0x55AA55AA;
++        hi ^= 0x55AA55AA;
++    }
++    if (stepYorig < 0)
++    {
++        lo ^= 0xFF00FF00;
++        hi ^= 0x00FF00FF;
++    }
++    if ((hi & 1) != 0)
++        lo = ~lo;
++    return combineLoHi(lo, hi);
++}
++
++// Reference coverage without a LUT (exclusive edge rule), used to check cover8x8_exact_fast.
++inline U64 cover8x8_exact_noLUT(S32 ox, S32 oy, S32 dx, S32 dy)
++{
++    S32 curr = ox * dy - oy * dx;
++    if (dy > 0 || (dy == 0 && dx <= 0))
++        curr--; // Exclusive.
++    return cover8x8_generateMask_noLUT(curr, dx, dy);
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_ctx.h b/csrc/common/cudaraster/sycl/cr_ctx.h
+new file mode 100644
+index 0000000..164b24f
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_ctx.h
+@@ -0,0 +1,67 @@
++// SYCL (Intel XPU) CudaRaster thread context and atomics helpers.
++//
++// CUDA kernels address a block as (threadIdx.x, threadIdx.y) with blockDim.x == 32 lanes per warp. The SYCL
++// kernels use a 1-D nd_range whose work-group size is 32 * warps, with reqd_sub_group_size(32), so
++//   lane = local_id % 32 (threadIdx.x), warp = local_id / 32 (threadIdx.y), tid = local_id.
++// Block indices map the same way: bx = blockIdx.x, bz = blockIdx.z (instance / image index).
++
++#pragma once
++#include <sycl/sycl.hpp>
++#include "cr_util.h"
++
++namespace CR
++{
++
++struct CRCtx
++{
++    sycl::sub_group sg;
++    sycl::group<1>  grp;
++    U32 lane;         // threadIdx.x
++    U32 warp;         // threadIdx.y
++    U32 tid;          // threadIdx.x + 32 * threadIdx.y (threads are numbered in block order)
++    U32 blockDimY;    // warps per block
++    U32 bx;           // blockIdx.x
++    U32 bz;           // blockIdx.z
++};
++
++// Device-scope atomic add / or / max on a 32-bit global integer, returning the old value.
++inline S32 atomicAddG(S32* addr, S32 v)
++{
++    sycl::atomic_ref<S32, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> ref(*addr);
++    return ref.fetch_add(v);
++}
++inline U32 atomicAddG(U32* addr, U32 v)
++{
++    sycl::atomic_ref<U32, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> ref(*addr);
++    return ref.fetch_add(v);
++}
++inline U32 atomicOrG(U32* addr, U32 v)
++{
++    sycl::atomic_ref<U32, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> ref(*addr);
++    return ref.fetch_or(v);
++}
++
++// Work-group (shared / local memory) atomics. Local pointers are generic pointers into work-group local memory.
++template <class T>
++inline T atomicAddL(T* addr, T v)
++{
++    sycl::atomic_ref<T, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space> ref(*addr);
++    return ref.fetch_add(v);
++}
++inline U32 atomicMinL(U32* addr, U32 v)
++{
++    sycl::atomic_ref<U32, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space> ref(*addr);
++    return ref.fetch_min(v);
++}
++inline U32 atomicMaxL(U32* addr, U32 v)
++{
++    sycl::atomic_ref<U32, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space> ref(*addr);
++    return ref.fetch_max(v);
++}
++inline U32 atomicOrL(U32* addr, U32 v)
++{
++    sycl::atomic_ref<U32, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::generic_space> ref(*addr);
++    return ref.fetch_or(v);
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_stage_bin.h b/csrc/common/cudaraster/sycl/cr_stage_bin.h
+new file mode 100644
+index 0000000..b046ce6
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_stage_bin.h
+@@ -0,0 +1,392 @@
++// SYCL port of BinRaster.inl (bin stage): distributes triangles (subtriangles) into bins, writing linked
++// lists of segments per bin. Operation-for-operation with the CUDA stage, with two structural changes that keep
++// the results identical:
++//   * Collectives (ballots, any) and sub-group barriers are executed by every lane of a warp; the CUDA code calls
++//     them inside `if (hasTri)` / `if (act)` branches, which the SYCL sub-group model does not allow.
++//   * The __match_any_sync shortcut for single-bin triangles is replaced by the generic atomicOr path, which
++//     sets exactly the same bits.
++
++#pragma once
++#include "cr_ctx.h"
++#include "cr_stage_setup.h"
++
++namespace CR
++{
++
++struct BinSLM
++{
++    U32* broadcast;     // [CR_BIN_WARPS + 16]
++    S32* outOfs;        // [CR_MAXBINS_SQR]
++    S32* outTotal;      // [CR_MAXBINS_SQR]
++    S32* overIndex;     // [CR_MAXBINS_SQR]
++    U32* outMask;       // [CR_BIN_WARPS][CR_MAXBINS_SQR + 1]
++    U32* outCount;      // [CR_BIN_WARPS][CR_MAXBINS_SQR + 1]
++    S32* triBuf;        // [CR_BIN_WARPS * 32 * 4]
++    U32* batchPos;      // [1]
++    U32* bufCount;      // [1]
++    U32* overTotal;     // [1]
++    U32* allocBase;     // [1]
++};
++
++inline void binRasterImpl(const CRCtx& c, const CRParams& p, BinSLM& s)
++{
++    const U32 thrInBlock = c.tid;
++    const U32 lane = c.lane;
++    const U32 warp = c.warp;
++    const S32 bz = (S32)c.bz;
++    const S32 bx = (S32)c.bx;
++    const CRImageParams& ip = getImageParams(p, bz);
++    CRAtomics& atomics = p.atomics[bz];
++    const U8* triSubtris = (const U8*)p.triSubtris + (size_t)p.maxSubtris * bz;
++    const CRTriangleHeader* triHeader = (const CRTriangleHeader*)p.triHeader + (size_t)p.maxSubtris * bz;
++    S32* binFirstSeg = (S32*)p.binFirstSeg + CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * bz;
++    S32* binTotal = (S32*)p.binTotal + CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * bz;
++    S32* binSegData = (S32*)p.binSegData + (size_t)p.maxBinSegs * CR_BIN_SEG_SIZE * bz;
++    S32* binSegNext = (S32*)p.binSegNext + (size_t)p.maxBinSegs * bz;
++    S32* binSegCount = (S32*)p.binSegCount + (size_t)p.maxBinSegs * bz;
++
++    // Uniform across the work-group (reads global memory that no thread of this group writes).
++    if (atomics.numSubtris > p.maxSubtris)
++        return;
++
++    const S32 widthBins = p.widthBins;
++    const S32 heightBins = p.heightBins;
++    const S32 numBins = p.numBins;
++    constexpr S32 MB = CR_MAXBINS_SQR;
++    constexpr S32 MASK_STRIDE = CR_MAXBINS_SQR + 1;
++    constexpr U32 TRIBUF_MASK = CR_BIN_WARPS * 32 * 4 - 1;
++    constexpr int binLog = CR_BIN_LOG2 + CR_TILE_LOG2 + CR_SUBPIXEL_LOG2;
++
++    S32 batchPos = 0;
++
++    // First 16 elements of broadcast are always zero.
++    if (thrInBlock < 16)
++        s.broadcast[thrInBlock] = 0;
++
++    // Initialise output linked lists and offsets.
++    if (thrInBlock < (U32)numBins)
++    {
++        binFirstSeg[(thrInBlock << CR_BIN_STREAMS_LOG2) + bx] = -1;
++        s.outOfs[thrInBlock] = -CR_BIN_SEG_SIZE;
++        s.outTotal[thrInBlock] = 0;
++    }
++
++    for (;;)
++    {
++        // Get a batch.
++        if (thrInBlock == 0)
++            s.batchPos[0] = atomicAddG(&atomics.binCounter, (S32)ip.binBatchSize);
++        sycl::group_barrier(c.grp);
++        batchPos = (S32)s.batchPos[0];
++
++        if (batchPos >= ip.triCount)
++            break; // Uniform: all batches done.
++
++        S32 bufIndex = 0;
++        S32 bufCount = 0;
++        const S32 batchEnd = sycl::min(batchPos + ip.binBatchSize, ip.triCount);
++
++        do
++        {
++            // Read more triangles.
++            while (bufCount < CR_BIN_WARPS * 32 && batchPos < batchEnd)
++            {
++                S32 triIdx = batchPos + (S32)thrInBlock;
++                S32 num = 0;
++                if (triIdx < batchEnd)
++                    num = triSubtris[triIdx];
++
++                // Cumulative sum of subtriangles within each warp.
++                U32 myIdx = (U32)popc(ballot(c.sg, (num & 1) != 0) & laneMaskLt(lane));
++                if (anySync(c.sg, ~0u, num > 1))
++                {
++                    myIdx += (U32)popc(ballot(c.sg, (num & 2) != 0) & laneMaskLt(lane)) * 2;
++                    myIdx += (U32)popc(ballot(c.sg, (num & 4) != 0) & laneMaskLt(lane)) * 4;
++                }
++                if (lane == 31) // Do not assume that the last lane wins the write.
++                    s.broadcast[warp + 16] = myIdx + (U32)num;
++                sycl::group_barrier(c.grp);
++
++                // Cumulative sum of per-warp subtriangle counts (warp 0 only; every lane of warp 0 takes part in the
++                // sub-group barriers, lanes >= CR_BIN_WARPS only read zeros and do not write).
++                if (warp == 0)
++                {
++                    const bool act = (thrInBlock < CR_BIN_WARPS);
++                    U32 val = act ? s.broadcast[thrInBlock + 16] : 0u;
++                    const U32 steps[4] = { 1, 2, 4, 8 };
++                    for (int k = 0; k < 4; k++)
++                    {
++                        const U32 d = steps[k];
++                        if (act)
++                            val += s.broadcast[thrInBlock + 16 - d];
++                        syncWarp(c.sg);
++                        if (act)
++                            s.broadcast[thrInBlock + 16] = val;
++                        syncWarp(c.sg);
++                    }
++                    // Initially assume that everything is consumed; only the last active lane writes.
++                    if (act && lane == CR_BIN_WARPS - 1)
++                    {
++                        s.batchPos[0] = (U32)(batchPos + CR_BIN_WARPS * 32);
++                        s.bufCount[0] = (U32)bufCount + val;
++                    }
++                }
++                sycl::group_barrier(c.grp);
++
++                // Skip if no subtriangles.
++                if (num)
++                {
++                    U32 pos = (U32)bufCount + myIdx + s.broadcast[warp + 16 - 1];
++                    // Only write if the entire triangle fits.
++                    if (pos + (U32)num <= (U32)(CR_BIN_WARPS * 32 * 4))
++                    {
++                        pos += (U32)bufIndex;
++                        pos &= TRIBUF_MASK;
++                        if (num == 1)
++                            s.triBuf[pos] = (S32)(triIdx * 8 + 7); // Single triangle.
++                        else
++                        {
++                            for (S32 i = 0; i < num; i++)
++                            {
++                                s.triBuf[pos] = triIdx * 8 + i;
++                                pos++;
++                                pos &= TRIBUF_MASK;
++                            }
++                        }
++                    }
++                    else if (pos <= (U32)(CR_BIN_WARPS * 32 * 4))
++                    {
++                        // This triangle is the first that failed: overwrite the total count and the triangle count.
++                        s.batchPos[0] = (U32)(batchPos + (S32)thrInBlock);
++                        s.bufCount[0] = pos;
++                    }
++                }
++
++                sycl::group_barrier(c.grp);
++                batchPos = (S32)s.batchPos[0];
++                bufCount = (S32)s.bufCount[0];
++            }
++
++            // Every warp clears its own output mask row.
++            for (S32 i = (S32)lane; i < numBins; i += 32)
++                s.outMask[warp * MASK_STRIDE + i] = 0;
++            syncWarp(c.sg);
++
++            // Choose our triangle.
++            CRTriangleHeader tri = {};
++            const bool hasTri = (thrInBlock < (U32)bufCount);
++            if (hasTri)
++            {
++                U32 triPos = (U32)bufIndex + thrInBlock;
++                triPos &= TRIBUF_MASK;
++                S32 triIdxRec = s.triBuf[triPos];
++                S32 dataIdx = triIdxRec >> 3;
++                S32 subtriIdx = triIdxRec & 7;
++                if (subtriIdx != 7)
++                    dataIdx = (S32)triHeader[dataIdx].misc + subtriIdx;
++                tri = triHeader[dataIdx];
++            }
++            // Packed view of the record, as the CUDA code reads it (uint4).
++            const U32 tx = prmt_pack16((U32)(U16)tri.v0x, (U32)(U16)tri.v0y);
++            const U32 ty = prmt_pack16((U32)(U16)tri.v1x, (U32)(U16)tri.v1y);
++            const U32 tz = prmt_pack16((U32)(U16)tri.v2x, (U32)(U16)tri.v2y);
++
++            // Setup bounding box and edge functions, and rasterize.
++            S32 lox = 0, loy = 0, hix = 0, hiy = 0;
++            S32 v0x = 0, v0y = 0, d01x = 0, d01y = 0, d02x = 0, d02y = 0;
++            if (hasTri)
++            {
++                v0x = add_s16lo_s16lo((S32)tx, p.widthPixelsVp * (CR_SUBPIXEL_SIZE >> 1));
++                v0y = add_s16hi_s16lo((S32)tx, p.heightPixelsVp * (CR_SUBPIXEL_SIZE >> 1));
++                d01x = sub_s16lo_s16lo((S32)ty, (S32)tx);
++                d01y = sub_s16hi_s16hi((S32)ty, (S32)tx);
++                d02x = sub_s16lo_s16lo((S32)tz, (S32)tx);
++                d02y = sub_s16hi_s16hi((S32)tz, (S32)tx);
++                lox = add_clamp_0_x((v0x + min_min(d01x, 0, d02x)) >> binLog, 0, widthBins - 1);
++                loy = add_clamp_0_x((v0y + min_min(d01y, 0, d02y)) >> binLog, 0, heightBins - 1);
++                hix = add_clamp_0_x((v0x + max_max(d01x, 0, d02x)) >> binLog, 0, widthBins - 1);
++                hiy = add_clamp_0_x((v0y + max_max(d01y, 0, d02y)) >> binLog, 0, heightBins - 1);
++            }
++            const U32 bit = hasTri ? (1u << lane) : 0u;
++
++            // Triangles touching more than two bins take the scanline path; the rest set bits directly.
++            const bool complex = hasTri && (hix > lox + 1 || hiy > loy + 1);
++            const bool anyComplex = anySync(c.sg, ~0u, complex);
++            if (hasTri && !anyComplex)
++            {
++                const S32 binIdx = lox + widthBins * loy;
++                atomicOrL(&s.outMask[warp * MASK_STRIDE + binIdx], bit);
++                if (hix > lox) atomicOrL(&s.outMask[warp * MASK_STRIDE + binIdx + 1], bit);
++                if (hiy > loy) atomicOrL(&s.outMask[warp * MASK_STRIDE + binIdx + widthBins], bit);
++                if (hix > lox && hiy > loy) atomicOrL(&s.outMask[warp * MASK_STRIDE + binIdx + widthBins + 1], bit);
++            }
++            else if (hasTri)
++            {
++                S32 d12x = d02x - d01x, d12y = d02y - d01y;
++                v0x -= lox << binLog;
++                v0y -= loy << binLog;
++                S32 t01 = v0x * d01y - v0y * d01x;
++                S32 t02 = v0y * d02x - v0x * d02y;
++                S32 t12 = d01x * d12y - d01y * d12x - t01 - t02;
++                S32 b01 = add_sub(t01 >> binLog, sycl::max(d01x, 0), sycl::min(d01y, 0));
++                S32 b02 = add_sub(t02 >> binLog, sycl::max(d02y, 0), sycl::min(d02x, 0));
++                S32 b12 = add_sub(t12 >> binLog, sycl::max(d12x, 0), sycl::min(d12y, 0));
++                const S32 width = hix - lox + 1;
++                d01x += width * d01y;
++                d02x += width * d02y;
++                d12x += width * d12y;
++                S32 currIdx = lox + loy * widthBins;
++                S32 skipIdx = (hix + 1) + loy * widthBins;
++                const S32 endIdx = lox + (hiy + 1) * widthBins;
++                const S32 ptrYInc = widthBins - width;
++                do
++                {
++                    if (b01 >= 0 && b02 >= 0 && b12 >= 0)
++                        atomicOrL(&s.outMask[warp * MASK_STRIDE + currIdx], bit);
++                    currIdx += 1, b01 -= d01y, b02 += d02y, b12 -= d12y;
++                    if (currIdx == skipIdx)
++                        currIdx += ptrYInc, b01 += d01x, b02 -= d02x, b12 += d12x, skipIdx += widthBins;
++                } while (currIdx != endIdx);
++            }
++
++            // Count per-bin contributions.
++            if (thrInBlock == 0)
++                s.overTotal[0] = 0;
++            sycl::group_barrier(c.grp); // Out masks are done.
++
++            S32 overIndex = -1;
++            const bool act = (thrInBlock < (U32)numBins);
++            U32 total = 0;
++            S32 ovrCandidate = 0;
++            if (act)
++            {
++                U32 running = 0;
++                for (int i = 0; i < CR_BIN_WARPS; i++)
++                {
++                    running += (U32)popc(s.outMask[i * MASK_STRIDE + thrInBlock]);
++                    s.outCount[i * MASK_STRIDE + thrInBlock] = running;
++                }
++                total = running;
++                // Overflow => request a new segment.
++                const S32 ofs = s.outOfs[thrInBlock];
++                ovrCandidate = (((ofs - 1) >> CR_BIN_SEG_LOG2) != (((ofs - 1) + (S32)total) >> CR_BIN_SEG_LOG2)) ? 1 : 0;
++            }
++            const bool ovr = act && ovrCandidate != 0;
++            const U32 ovrMask = ballotSync(c.sg, ~0u, ovr);
++            if (ovr)
++            {
++                overIndex = popc(ovrMask & laneMaskLt(lane));
++                if (overIndex == 0)
++                    s.broadcast[warp + 16] = atomicAddL(&s.overTotal[0], (U32)popc(ovrMask));
++            }
++            syncWarp(c.sg); // Ordering for the broadcast write above (all lanes participate).
++            if (ovr)
++            {
++                overIndex += (S32)s.broadcast[warp + 16];
++                s.overIndex[thrInBlock] = overIndex;
++            }
++
++            // Sync after overTotal is ready.
++            sycl::group_barrier(c.grp);
++
++            // At least one segment overflowed => allocate segments.
++            const U32 overTotal = s.overTotal[0];
++            U32 allocBase = 0;
++            if (overTotal > 0)
++            {
++                if (thrInBlock == 0)
++                {
++                    const U32 base = (U32)atomicAddG(&atomics.numBinSegs, (S32)overTotal);
++                    s.allocBase[0] = (base + overTotal <= (U32)p.maxBinSegs) ? base : 0;
++                }
++                sycl::group_barrier(c.grp);
++                allocBase = s.allocBase[0];
++
++                // Did my bin overflow?
++                if (overIndex != -1)
++                {
++                    const S32 segIdx = (S32)allocBase + overIndex;
++                    if (s.outOfs[thrInBlock] < 0)
++                        binFirstSeg[(thrInBlock << CR_BIN_STREAMS_LOG2) + bx] = segIdx;
++                    else
++                        binSegNext[(s.outOfs[thrInBlock] - 1) >> CR_BIN_SEG_LOG2] = segIdx;
++                    binSegNext[segIdx] = -1;
++                    binSegCount[segIdx] = CR_BIN_SEG_SIZE;
++                }
++            }
++
++            // Concurrent emission: each warp handles its own triangles.
++            if (hasTri)
++            {
++                const S32 triPos = (S32)((bufIndex + (S32)thrInBlock) & (CR_BIN_WARPS * 32 * 4 - 1));
++                S32 currBin = lox + loy * widthBins;
++                S32 skipBin = (hix + 1) + loy * widthBins;
++                const S32 endBin = lox + (hiy + 1) * widthBins;
++                const S32 binYInc = widthBins - (hix - lox + 1);
++                do
++                {
++                    const U32 outMask = s.outMask[warp * MASK_STRIDE + currBin];
++                    if (outMask & (1u << lane))
++                    {
++                        S32 idx = popc(outMask & laneMaskLt(lane));
++                        if (warp > 0)
++                            idx += (S32)s.outCount[(warp - 1) * MASK_STRIDE + currBin];
++                        const S32 base = s.outOfs[currBin];
++                        const S32 freeSlots = (-base) & (CR_BIN_SEG_SIZE - 1);
++                        if (idx >= freeSlots)
++                            idx += (((S32)allocBase + s.overIndex[currBin]) << CR_BIN_SEG_LOG2) - freeSlots;
++                        else
++                            idx += base;
++                        binSegData[idx] = s.triBuf[triPos];
++                    }
++                    currBin++;
++                    if (currBin == skipBin)
++                        currBin += binYInc, skipBin += widthBins;
++                } while (currBin != endBin);
++            }
++
++            // Wait for all triangles to finish, then replace overflowed segment offsets.
++            sycl::group_barrier(c.grp);
++            if (thrInBlock < (U32)numBins)
++            {
++                const U32 binTot = s.outCount[(CR_BIN_WARPS - 1) * MASK_STRIDE + thrInBlock];
++                const S32 oldOfs = s.outOfs[thrInBlock];
++                if (overIndex == -1)
++                    s.outOfs[thrInBlock] = oldOfs + (S32)binTot;
++                else
++                {
++                    S32 addr = oldOfs + (S32)binTot;
++                    addr = ((addr - 1) & (CR_BIN_SEG_SIZE - 1)) + 1;
++                    addr += ((S32)allocBase + overIndex) << CR_BIN_SEG_LOG2;
++                    s.outOfs[thrInBlock] = addr;
++                }
++                s.outTotal[thrInBlock] += (S32)binTot;
++            }
++
++            // These triangles are now done.
++            S32 count = sycl::min(bufCount, CR_BIN_WARPS * 32);
++            bufCount -= count;
++            bufIndex += count;
++            bufIndex &= (CR_BIN_WARPS * 32 * 4 - 1);
++        } while (bufCount > 0 || batchPos < batchEnd);
++
++        // Flush all bins.
++        if (thrInBlock < (U32)numBins)
++        {
++            S32 ofs = s.outOfs[thrInBlock];
++            if (ofs & (CR_BIN_SEG_SIZE - 1))
++            {
++                S32 seg = ofs >> CR_BIN_SEG_LOG2;
++                binSegCount[seg] = ofs & (CR_BIN_SEG_SIZE - 1);
++                s.outOfs[thrInBlock] = (ofs + CR_BIN_SEG_SIZE - 1) & -CR_BIN_SEG_SIZE;
++            }
++        }
++    }
++
++    // Output totals.
++    if (thrInBlock < (U32)numBins)
++        binTotal[(thrInBlock << CR_BIN_STREAMS_LOG2) + bx] = s.outTotal[thrInBlock];
++    (void)MB; (void)heightBins;
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_stage_coarse.h b/csrc/common/cudaraster/sycl/cr_stage_coarse.h
+new file mode 100644
+index 0000000..69cd067
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_stage_coarse.h
+@@ -0,0 +1,653 @@
++// SYCL port of CoarseRaster.inl (coarse stage): walks the triangles of each bin in order, emits (triangle, tile)
++// pairs for the tiles each triangle touches, and writes per-tile segment lists consumed by the fine stage.
++//
++// Same algorithm and result layout as the CUDA stage. Structural differences, all keeping the results identical:
++//   * Sub-group collectives and barriers are executed by every lane. Where the CUDA code branches on a per-lane
++//     predicate around __ballot_sync / __syncwarp, the SYCL code runs the loop uniformly and predicates the work.
++//   * Byte-pointer arithmetic over shared arrays is written as index arithmetic on U32 arrays with the same strides.
++
++#pragma once
++#include "cr_ctx.h"
++#include "cr_stage_setup.h"
++
++namespace CR
++{
++
++struct CoarseSLM
++{
++    U32* workCounter;          // [1]
++    U32* scanTemp;             // [CR_COARSE_WARPS][48]
++    U32* binOrder;             // [CR_MAXBINS_SQR]
++    S32* binStreamCurrSeg;     // [CR_BIN_STREAMS_SIZE]
++    U32* binStreamFirstTri;    // [CR_BIN_STREAMS_SIZE]
++    S32* triQueue;             // [CR_COARSE_QUEUE_SIZE]
++    S32* triQueueWritePos;     // [1]
++    U32* binStreamSelectedOfs; // [1]
++    U32* binStreamSelectedSize;// [1]
++    U32* warpEmitMask;         // [CR_COARSE_WARPS][CR_BIN_SQR + 1]
++    U32* warpEmitPrefixSum;    // [CR_COARSE_WARPS][CR_BIN_SQR + 1]
++    U32* tileEmitPrefixSum;    // [CR_BIN_SQR + 1]
++    U32* tileAllocPrefixSum;   // [CR_BIN_SQR + 1]
++    S32* tileStreamCurrOfs;    // [CR_BIN_SQR]
++    U32* firstAllocSeg;        // [1]
++    U32* firstActiveIdx;       // [1]
++};
++
++inline S32 globalTileIdx(S32 tileInBin, S32 widthTiles)
++{
++    S32 tileX = tileInBin & (CR_BIN_SIZE - 1);
++    S32 tileY = tileInBin >> CR_BIN_LOG2;
++    return tileX + tileY * widthTiles;
++}
++
++// sortShared from Util.inl: sorts numItems elements in local memory. Every lane of the work-group must call it.
++template <class T>
++inline void sortShared(const CRCtx& c, T* ptr, S32 numItems)
++{
++    const S32 thrInBlock = (S32)c.tid;
++    S32 range = 16;
++
++    // Transposition sort within each 16-wide subrange.
++    const S32 base = thrInBlock * 2;
++    const bool act = (base < numItems - 1);
++    const U32 actMask = ballot(c.sg, act);
++    const bool tryOdd = act && (base < numItems - 2 && (~base & (range - 2)) != 0);
++    T mid = act ? ptr[base + 1] : T();
++    for (S32 iter = 0; iter < range; iter += 2)
++    {
++        // Evens.
++        if (act)
++        {
++            T tmp = ptr[base + 0];
++            if (tmp > mid)
++            {
++                ptr[base + 0] = mid;
++                mid = tmp;
++            }
++        }
++        syncWarp(c.sg);
++        // Odds.
++        if (tryOdd)
++        {
++            T tmp = ptr[base + 2];
++            if (mid > tmp)
++            {
++                ptr[base + 2] = mid;
++                mid = tmp;
++            }
++        }
++        syncWarp(c.sg);
++    }
++    if (act)
++        ptr[base + 1] = mid;
++    (void)actMask;
++
++    // Multiple subranges => merge hierarchically.
++    for (; range < numItems; range <<= 1)
++    {
++        sycl::group_barrier(c.grp);
++        T item = T();
++        S32 slot = 0;
++        if (thrInBlock < numItems)
++        {
++            item = ptr[thrInBlock];
++            slot = (thrInBlock & -range) ^ range;
++            if (slot < numItems)
++            {
++                T tmp = ptr[slot];
++                const bool inclusive = ((thrInBlock & range) != 0);
++                if (tmp < item || (inclusive && tmp == item))
++                {
++                    for (S32 step = (range >> 1); step != 0; step >>= 1)
++                    {
++                        S32 probe = slot + step;
++                        if (probe < numItems)
++                        {
++                            tmp = ptr[probe];
++                            if (tmp < item || (inclusive && tmp == item))
++                                slot = probe;
++                        }
++                    }
++                    slot++;
++                }
++            }
++        }
++        sycl::group_barrier(c.grp);
++        if (thrInBlock < numItems)
++            ptr[slot + (thrInBlock & (range * 2 - 1)) - range] = item;
++    }
++}
++
++inline void coarseRasterImpl(const CRCtx& c, const CRParams& p, CoarseSLM& s)
++{
++    const S32 bz = (S32)c.bz;
++    CRAtomics& atomics = p.atomics[bz];
++    const CRTriangleHeader* triHeader = (const CRTriangleHeader*)p.triHeader + (size_t)p.maxSubtris * bz;
++    const S32* binFirstSeg = (const S32*)p.binFirstSeg + CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * bz;
++    const S32* binTotal = (const S32*)p.binTotal + CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * bz;
++    const S32* binSegData = (const S32*)p.binSegData + (size_t)p.maxBinSegs * CR_BIN_SEG_SIZE * bz;
++    const S32* binSegNext = (const S32*)p.binSegNext + (size_t)p.maxBinSegs * bz;
++    const S32* binSegCount = (const S32*)p.binSegCount + (size_t)p.maxBinSegs * bz;
++    S32* activeTiles = (S32*)p.activeTiles + CR_MAXTILES_SQR * bz;
++    S32* tileFirstSeg = (S32*)p.tileFirstSeg + CR_MAXTILES_SQR * bz;
++    S32* tileSegData = (S32*)p.tileSegData + (size_t)p.maxTileSegs * CR_TILE_SEG_SIZE * bz;
++    S32* tileSegNext = (S32*)p.tileSegNext + (size_t)p.maxTileSegs * bz;
++    S32* tileSegCount = (S32*)p.tileSegCount + (size_t)p.maxTileSegs * bz;
++
++    const S32 tileLog = CR_TILE_LOG2 + CR_SUBPIXEL_LOG2;
++    const S32 thrInBlock = (S32)c.tid;
++    const S32 emitShift = CR_BIN_LOG2 * 2 + 5; // We scan ((numEmits << emitShift) | numAllocs) over tiles.
++    constexpr S32 NQ = CR_COARSE_WARPS * 32;      // threads per block
++    constexpr S32 MASKSTRIDE = CR_BIN_SQR + 1;   // row stride of the per-warp tables
++    constexpr S32 SCANSTRIDE = 48;
++
++    if (atomics.numSubtris > p.maxSubtris || atomics.numBinSegs > p.maxBinSegs)
++        return;
++
++    // Initialise shared arrays.
++    if (thrInBlock == 0)
++    {
++        s.tileEmitPrefixSum[0] = 0;
++        s.tileAllocPrefixSum[0] = 0;
++    }
++    s.scanTemp[c.warp * SCANSTRIDE + c.lane] = 0;
++
++    // Sort bins in descending order of triangle count.
++    for (S32 binIdx = thrInBlock; binIdx < p.numBins; binIdx += NQ)
++    {
++        S32 count = 0;
++        for (S32 i = 0; i < CR_BIN_STREAMS_SIZE; i++)
++            count += binTotal[(binIdx << CR_BIN_STREAMS_LOG2) + i];
++        s.binOrder[binIdx] = ((U32)~count << (CR_MAXBINS_LOG2 * 2)) | (U32)binIdx;
++    }
++    sycl::group_barrier(c.grp);
++    sortShared(c, s.binOrder, p.numBins);
++
++    // Process each bin by one block.
++    for (;;)
++    {
++        // Pick a bin for the block.
++        if (thrInBlock == 0)
++            s.workCounter[0] = (U32)atomicAddG(&atomics.coarseCounter, 1);
++        sycl::group_barrier(c.grp);
++        const S32 workCounter = (S32)s.workCounter[0];
++        if (workCounter >= p.numBins)
++            break; // Uniform.
++
++        const U32 binOrder = s.binOrder[workCounter];
++        const bool binEmpty = ((~binOrder >> (CR_MAXBINS_LOG2 * 2)) == 0);
++        if (binEmpty && !p.deferredClear)
++            break; // Uniform.
++        const S32 binIdx = (S32)(binOrder & (CR_MAXBINS_SQR - 1));
++
++        // Initialise input/output streams.
++        S32 triQueueWritePos = 0;
++        S32 triQueueReadPos = 0;
++        if (thrInBlock < CR_BIN_STREAMS_SIZE)
++        {
++            S32 segIdx = binFirstSeg[(binIdx << CR_BIN_STREAMS_LOG2) + thrInBlock];
++            s.binStreamCurrSeg[thrInBlock] = segIdx;
++            s.binStreamFirstTri[thrInBlock] = (segIdx == -1) ? ~0u : (U32)binSegData[segIdx << CR_BIN_SEG_LOG2];
++        }
++        for (S32 tileInBin = NQ - 1 - thrInBlock; tileInBin < CR_BIN_SQR; tileInBin += NQ)
++            s.tileStreamCurrOfs[tileInBin] = -CR_TILE_SEG_SIZE;
++
++        // Initialise per-bin state.
++        const S32 binY = (S32)idiv_fast((U32)binIdx, (U32)p.widthBins);
++        const S32 binX = binIdx - binY * p.widthBins;
++        const S32 originX = (binX << (CR_BIN_LOG2 + tileLog)) - (p.widthPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++        const S32 originY = (binY << (CR_BIN_LOG2 + tileLog)) - (p.heightPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++        const S32 maxTileXInBin = sycl::min(p.widthTiles - (binX << CR_BIN_LOG2), CR_BIN_SIZE) - 1;
++        const S32 maxTileYInBin = sycl::min(p.heightTiles - (binY << CR_BIN_LOG2), CR_BIN_SIZE) - 1;
++        const S32 binTileIdx = (binX + binY * p.widthTiles) << CR_BIN_LOG2;
++
++        // Entire block: merge input streams and process triangles.
++        if (!binEmpty)
++        do
++        {
++            //------------------------------------------------------------------------
++            // Merge.
++            //------------------------------------------------------------------------
++            while (triQueueWritePos - triQueueReadPos <= NQ)
++            {
++                // First warp: choose the segment with the lowest initial triangle index.
++                const bool hasStream = (thrInBlock < CR_BIN_STREAMS_SIZE);
++                const U32 hasStreamMask = ballot(c.sg, hasStream);
++                const U32 firstTri = hasStream ? s.binStreamFirstTri[thrInBlock] : ~0u;
++                if (c.warp == 0)
++                {
++                    U32 t = firstTri;
++                    U32* v = &s.scanTemp[thrInBlock + 16];
++                    v[0] = t; syncWarp(c.sg); if (hasStream) t = sycl::min(t, v[-1]); syncWarp(c.sg);
++                    v[0] = t; syncWarp(c.sg); if (hasStream) t = sycl::min(t, v[-2]); syncWarp(c.sg);
++                    v[0] = t; syncWarp(c.sg); if (hasStream) t = sycl::min(t, v[-4]); syncWarp(c.sg);
++                    v[0] = t; syncWarp(c.sg); if (hasStream) t = sycl::min(t, v[-8]); syncWarp(c.sg);
++                    v[0] = t; syncWarp(c.sg);
++                    // Consume and broadcast.
++                    const bool first = hasStream && (s.scanTemp[CR_BIN_STREAMS_SIZE - 1 + 16] == firstTri);
++                    const U32 firstMask = ballotSync(c.sg, hasStreamMask, first);
++                    if (first && (firstMask >> c.lane) == 1u)
++                    {
++                        S32 segIdx = s.binStreamCurrSeg[thrInBlock];
++                        s.binStreamSelectedOfs[0] = (U32)segIdx << CR_BIN_SEG_LOG2;
++                        if (segIdx != -1)
++                        {
++                            S32 segSize = binSegCount[segIdx];
++                            S32 segNext = binSegNext[segIdx];
++                            s.binStreamSelectedSize[0] = (U32)segSize;
++                            s.triQueueWritePos[0] = triQueueWritePos + segSize;
++                            s.binStreamCurrSeg[thrInBlock] = segNext;
++                            s.binStreamFirstTri[thrInBlock] = (segNext == -1) ? ~0u : (U32)binSegData[segNext << CR_BIN_SEG_LOG2];
++                        }
++                    }
++                }
++                // No more segments => break.
++                sycl::group_barrier(c.grp);
++                triQueueWritePos = s.triQueueWritePos[0];
++                const S32 segOfs = (S32)s.binStreamSelectedOfs[0];
++                if (segOfs < 0)
++                    break; // Uniform.
++                const S32 segSize = (S32)s.binStreamSelectedSize[0];
++                sycl::group_barrier(c.grp);
++
++                // Fetch triangles into the queue.
++                for (S32 idxInSeg = NQ - 1 - thrInBlock; idxInSeg < segSize; idxInSeg += NQ)
++                {
++                    S32 triIdx = binSegData[segOfs + idxInSeg];
++                    s.triQueue[(triQueueWritePos - segSize + idxInSeg) & (CR_COARSE_QUEUE_SIZE - 1)] = triIdx;
++                }
++            }
++
++            // All threads: clear emit masks.
++            for (S32 maskIdx = thrInBlock; maskIdx < CR_COARSE_WARPS * CR_BIN_SQR; maskIdx += NQ)
++                s.warpEmitMask[(maskIdx >> (CR_BIN_LOG2 * 2)) * MASKSTRIDE + (maskIdx & (CR_BIN_SQR - 1))] = 0;
++            sycl::group_barrier(c.grp);
++
++            //------------------------------------------------------------------------
++            // Raster.
++            //------------------------------------------------------------------------
++            // Triangle per thread: read from the queue.
++            S32 triIdx = -1;
++            if (triQueueReadPos + thrInBlock < triQueueWritePos)
++                triIdx = s.triQueue[(triQueueReadPos + thrInBlock) & (CR_COARSE_QUEUE_SIZE - 1)];
++            CRTriangleHeader rec = {};
++            if (triIdx != -1)
++            {
++                S32 dataIdx = triIdx >> 3;
++                S32 subtriIdx = triIdx & 7;
++                if (subtriIdx != 7)
++                    dataIdx = (S32)triHeader[dataIdx].misc + subtriIdx;
++                rec = triHeader[dataIdx];
++            }
++            const U32 tx = prmt_pack16((U32)(U16)rec.v0x, (U32)(U16)rec.v0y);
++            const U32 ty = prmt_pack16((U32)(U16)rec.v1x, (U32)(U16)rec.v1y);
++            const U32 tz = prmt_pack16((U32)(U16)rec.v2x, (U32)(U16)rec.v2y);
++
++            // 32 triangles per warp: record emits (= tile intersections).
++            if (anySync(c.sg, ~0u, triIdx != -1))
++            {
++                S32 v0x = sub_s16lo_s16lo((S32)tx, originX);
++                S32 v0y = sub_s16hi_s16lo((S32)tx, originY);
++                S32 d01x = sub_s16lo_s16lo((S32)ty, (S32)tx);
++                S32 d01y = sub_s16hi_s16hi((S32)ty, (S32)tx);
++                S32 d02x = sub_s16lo_s16lo((S32)tz, (S32)tx);
++                S32 d02y = sub_s16hi_s16hi((S32)tz, (S32)tx);
++
++                // Tile-based AABB (lanes without a triangle carry garbage here and are masked out below).
++                S32 lox = add_clamp_0_x((v0x + min_min(d01x, 0, d02x)) >> tileLog, 0, maxTileXInBin);
++                S32 loy = add_clamp_0_x((v0y + min_min(d01y, 0, d02y)) >> tileLog, 0, maxTileYInBin);
++                S32 hix = add_clamp_0_x((v0x + max_max(d01x, 0, d02x)) >> tileLog, 0, maxTileXInBin);
++                S32 hiy = add_clamp_0_x((v0y + max_max(d01y, 0, d02y)) >> tileLog, 0, maxTileYInBin);
++                S32 sizex = add_sub(hix, 1, lox);
++                S32 sizey = add_sub(hiy, 1, loy);
++                S32 area = sizex * sizey;
++
++                // Miscellaneous init. currIdx indexes s.warpEmitMask row c.warp (tile linear index).
++                const U32 maskBit = 1u << c.lane;
++                U32* rowMask = s.warpEmitMask + c.warp * MASKSTRIDE;
++                S32 currIdx = lox + (loy << CR_BIN_LOG2);
++                const S32 ptrYInc = CR_BIN_SIZE - sizex;
++
++                // Case A: all AABBs are small => record the full AABB using atomics.
++                if (allSync(c.sg, ~0u, sizex <= 2 && sizey <= 2))
++                {
++                    if (triIdx != -1)
++                    {
++                        atomicOrL(&rowMask[currIdx], maskBit);
++                        if (sizex == 2) atomicOrL(&rowMask[currIdx + 1], maskBit);
++                        if (sizey == 2) atomicOrL(&rowMask[currIdx + CR_BIN_SIZE], maskBit);
++                        if (sizex == 2 && sizey == 2) atomicOrL(&rowMask[currIdx + 1 + CR_BIN_SIZE], maskBit);
++                    }
++                }
++                else
++                {
++                    // Warp-AABB (scan-32 over the per-lane AABB masks).
++                    U32 aabbMask = add_sub(2 << hix, 0x20000 << hiy, 1 << lox) - (0x10000 << loy);
++                    if (triIdx == -1)
++                        aabbMask = 0;
++                    U32* v = &s.scanTemp[c.warp * SCANSTRIDE + c.lane + 16];
++                    v[0] = aabbMask; syncWarp(c.sg); aabbMask |= v[-1]; syncWarp(c.sg);
++                    v[0] = aabbMask; syncWarp(c.sg); aabbMask |= v[-2]; syncWarp(c.sg);
++                    v[0] = aabbMask; syncWarp(c.sg); aabbMask |= v[-4]; syncWarp(c.sg);
++                    v[0] = aabbMask; syncWarp(c.sg); aabbMask |= v[-8]; syncWarp(c.sg);
++                    v[0] = aabbMask; syncWarp(c.sg); aabbMask |= v[-16]; syncWarp(c.sg);
++                    v[0] = aabbMask; syncWarp(c.sg);
++                    aabbMask = s.scanTemp[c.warp * SCANSTRIDE + 47];
++                    const U32 maskX = aabbMask & 0xFFFF;
++                    const U32 maskY = aabbMask >> 16;
++                    const S32 wlox = findLeadingOne(maskX ^ (maskX - 1));
++                    const S32 wloy = findLeadingOne(maskY ^ (maskY - 1));
++                    const S32 whix = findLeadingOne(maskX);
++                    const S32 whiy = findLeadingOne(maskY);
++                    const S32 warea = (add_sub((U32)whix, 1, (U32)wlox)) * (add_sub((U32)whiy, 1, (U32)wloy));
++
++                    // Initialise edge functions.
++                    S32 d12x = d02x - d01x;
++                    S32 d12y = d02y - d01y;
++                    v0x -= lox << tileLog;
++                    v0y -= loy << tileLog;
++                    S32 t01 = v0x * d01y - v0y * d01x;
++                    S32 t02 = v0y * d02x - v0x * d02y;
++                    S32 t12 = d01x * d12y - d01y * d12x - t01 - t02;
++                    S32 b01 = add_sub(t01 >> tileLog, sycl::max(d01x, 0), sycl::min(d01y, 0));
++                    S32 b02 = add_sub(t02 >> tileLog, sycl::max(d02y, 0), sycl::min(d02x, 0));
++                    S32 b12 = add_sub(t12 >> tileLog, sycl::max(d12x, 0), sycl::min(d12y, 0));
++                    d01x += sizex * d01y;
++                    d02x += sizex * d02y;
++                    d12x += sizex * d12y;
++
++                    // Case B: warp-AABB is not much larger than the largest AABB => check tiles in the
++                    // warp-AABB and record with ballots.
++                    if (anySync(c.sg, ~0u, warea * 4 <= area * 8))
++                    {
++                        const bool act = (triIdx != -1);
++                        // The loop bounds are warp-uniform (they come from the warp-AABB), so all lanes take part in
++                        // every ballot; per-lane work is predicated.
++                        for (S32 y = wloy; y <= whiy; y++)
++                        {
++                            const bool yIn = act && (y >= loy && y <= hiy);
++                            const U32 yMask = ballot(c.sg, yIn);
++                            for (S32 x = wlox; x <= whix; x++)
++                            {
++                                const bool xyIn = yIn && (x >= lox && x <= hix);
++                                const U32 xyMask = ballotSync(c.sg, yMask, xyIn);
++                                const U32 res = ballotSync(c.sg, xyMask, xyIn && b01 >= 0 && b02 >= 0 && b12 >= 0);
++                                if (xyIn && (S32)c.lane == findLeadingOne(xyMask))
++                                    rowMask[currIdx] = res;
++                                if (xyIn)
++                                    currIdx += 1, b01 -= d01y, b02 += d02y, b12 -= d12y;
++                            }
++                            if (yIn)
++                                currIdx += ptrYInc, b01 += d01x, b02 -= d02x, b12 += d12x;
++                        }
++                    }
++                    // Case C: general case => check tiles in the AABB and record using atomics.
++                    else
++                    {
++                        if (triIdx != -1)
++                        {
++                            const S32 skipIdx0 = currIdx + sizex;
++                            const S32 endIdx = currIdx + sizey * CR_BIN_SIZE;
++                            S32 skipIdx = skipIdx0;
++                            do
++                            {
++                                if (b01 >= 0 && b02 >= 0 && b12 >= 0)
++                                    atomicOrL(&rowMask[currIdx], maskBit);
++                                currIdx += 1, b01 -= d01y, b02 += d02y, b12 -= d12y;
++                                if (currIdx == skipIdx)
++                                    currIdx += ptrYInc, b01 += d01x, b02 -= d02x, b12 += d12x, skipIdx += CR_BIN_SIZE;
++                            } while (currIdx != endIdx);
++                        }
++                    }
++                }
++            }
++            sycl::group_barrier(c.grp);
++
++            //------------------------------------------------------------------------
++            // Count.
++            //------------------------------------------------------------------------
++            // Tile per thread: prefix sums of emits over warps, then over tiles.
++            for (S32 tileInBinBase = 0; tileInBinBase < CR_BIN_SQR; tileInBinBase += NQ)
++            {
++                const S32 tileInBin = tileInBinBase + thrInBlock;
++                const bool act = (tileInBin < CR_BIN_SQR);
++                const U32 actMask = ballot(c.sg, act);
++                if (act)
++                {
++                    S32 tileEmits = 0;
++                    for (S32 i = 0; i < CR_COARSE_WARPS; i++)
++                    {
++                        tileEmits += popc(s.warpEmitMask[i * MASKSTRIDE + tileInBin]);
++                        s.warpEmitPrefixSum[i * MASKSTRIDE + tileInBin] = (U32)tileEmits;
++                    }
++
++                    // Number of segments to allocate.
++                    const S32 spaceLeft = -s.tileStreamCurrOfs[tileInBin] & (CR_TILE_SEG_SIZE - 1);
++                    const S32 tileAllocs = (tileEmits - spaceLeft + CR_TILE_SEG_SIZE - 1) >> CR_TILE_SEG_LOG2;
++                    U32* v = &s.tileEmitPrefixSum[tileInBin + 1];
++
++                    // All counters within the warp are small => prefix sum using ballots.
++                    if (!anySync(c.sg, actMask, tileEmits >= 2))
++                    {
++                        const U32 m = laneMaskLe(c.lane);
++                        *v = ((U32)popc(ballotSync(c.sg, actMask, (tileEmits & 1) != 0) & m) << emitShift)
++                           | (U32)popc(ballotSync(c.sg, actMask, (tileAllocs & 1) != 0) & m);
++                    }
++                    // Otherwise => scan-32 within the warp.
++                    else
++                    {
++                        U32 sum = ((U32)tileEmits << emitShift) | (U32)tileAllocs;
++                        *v = sum; syncWarp(c.sg); if (c.lane >= 1)  sum += v[-1]; syncWarp(c.sg);
++                        *v = sum; syncWarp(c.sg); if (c.lane >= 2)  sum += v[-2]; syncWarp(c.sg);
++                        *v = sum; syncWarp(c.sg); if (c.lane >= 4)  sum += v[-4]; syncWarp(c.sg);
++                        *v = sum; syncWarp(c.sg); if (c.lane >= 8)  sum += v[-8]; syncWarp(c.sg);
++                        *v = sum; syncWarp(c.sg); if (c.lane >= 16) sum += v[-16]; syncWarp(c.sg);
++                        *v = sum; syncWarp(c.sg);
++                    }
++                }
++            }
++
++            // First warp: scan-8 over the 32-tile groups.
++            sycl::group_barrier(c.grp);
++            const bool scan8 = (thrInBlock < CR_BIN_SQR / 32);
++            if (c.warp == 0)
++            {
++                S32 sum = scan8 ? (S32)s.tileEmitPrefixSum[(thrInBlock << 5) + 32] : 0;
++                U32* v = &s.scanTemp[thrInBlock + 16];
++                v[0] = (U32)sum; syncWarp(c.sg);
++                if (CR_BIN_SQR > 1 * 32) { if (scan8) sum += (S32)v[-1]; syncWarp(c.sg); v[0] = (U32)sum; syncWarp(c.sg); }
++                if (CR_BIN_SQR > 2 * 32) { if (scan8) sum += (S32)v[-2]; syncWarp(c.sg); v[0] = (U32)sum; syncWarp(c.sg); }
++                if (CR_BIN_SQR > 4 * 32) { if (scan8) sum += (S32)v[-4]; syncWarp(c.sg); v[0] = (U32)sum; syncWarp(c.sg); }
++            }
++            sycl::group_barrier(c.grp);
++
++            // Tile per thread: finalise prefix sums. Single thread: allocate segments.
++            for (S32 tileInBin = thrInBlock; tileInBin < CR_BIN_SQR; tileInBin += NQ)
++            {
++                const S32 sum = (S32)s.tileEmitPrefixSum[tileInBin + 1] + (S32)s.scanTemp[(tileInBin >> 5) + 15];
++                const S32 numEmits = sum >> emitShift;
++                const S32 numAllocs = sum & ((1 << emitShift) - 1);
++                s.tileEmitPrefixSum[tileInBin + 1] = (U32)numEmits;
++                s.tileAllocPrefixSum[tileInBin + 1] = (U32)numAllocs;
++                if (tileInBin == CR_BIN_SQR - 1 && numAllocs != 0)
++                {
++                    const U32 t = (U32)atomicAddG(&atomics.numTileSegs, numAllocs);
++                    s.firstAllocSeg[0] = (t + numAllocs <= (U32)p.maxTileSegs) ? t : 0;
++                }
++            }
++            sycl::group_barrier(c.grp);
++
++            const S32 firstAllocSeg = (S32)s.firstAllocSeg[0];
++            const S32 totalEmits = (S32)s.tileEmitPrefixSum[CR_BIN_SQR];
++            const S32 totalAllocs = (S32)s.tileAllocPrefixSum[CR_BIN_SQR];
++
++            //------------------------------------------------------------------------
++            // Emit.
++            //------------------------------------------------------------------------
++            for (S32 emitInBin = thrInBlock; emitInBin < totalEmits; emitInBin += NQ)
++            {
++                // Find the tile in the bin: binary lifting over the exclusive tile prefix sums.
++                S32 tileInBin = 0;
++                for (S32 step = 0x80; step >= 1; step >>= 1)
++                {
++                    S32 probe = tileInBin + step;
++                    if (emitInBin >= (S32)s.tileEmitPrefixSum[probe])
++                        tileInBin = probe;
++                }
++                const S32 emitInTile = emitInBin - (S32)s.tileEmitPrefixSum[tileInBin];
++
++                // Find the warp in the tile: binary lifting over the per-warp inclusive prefix sums (row -1 = 0 base).
++                S32 warpRow = -1; // Last row whose inclusive prefix is <= emitInTile.
++                for (S32 step = 8; step >= 1; step >>= 1)
++                {
++                    S32 probe = warpRow + step;
++                    if (emitInTile >= (S32)s.warpEmitPrefixSum[probe * MASKSTRIDE + tileInBin])
++                        warpRow = probe;
++                }
++                const S32 warpInTile = warpRow + 1;
++                U32 emitMask = s.warpEmitMask[warpInTile * MASKSTRIDE + tileInBin];
++                S32 emitInWarp = emitInTile - (S32)s.warpEmitPrefixSum[warpInTile * MASKSTRIDE + tileInBin] + popc(emitMask);
++
++                // Find the thread in the warp: binary search over the 32 emit bits.
++                S32 threadInWarp = 0;
++                S32 pop = popc(emitMask & 0xFFFF);
++                bool pred = (emitInWarp >= pop);
++                if (pred) emitInWarp -= pop;
++                if (pred) emitMask >>= 0x10;
++                if (pred) threadInWarp += 0x10;
++                pop = popc(emitMask & 0xFF);
++                pred = (emitInWarp >= pop);
++                if (pred) emitInWarp -= pop;
++                if (pred) emitMask >>= 0x08;
++                if (pred) threadInWarp += 0x08;
++                pop = popc(emitMask & 0xF);
++                pred = (emitInWarp >= pop);
++                if (pred) emitInWarp -= pop;
++                if (pred) emitMask >>= 0x04;
++                if (pred) threadInWarp += 0x04;
++                pop = popc(emitMask & 0x3);
++                pred = (emitInWarp >= pop);
++                if (pred) emitInWarp -= pop;
++                if (pred) emitMask >>= 0x02;
++                if (pred) threadInWarp += 0x02;
++                if (emitInWarp >= (S32)(emitMask & 1))
++                    threadInWarp++;
++
++                // Where to write.
++                const S32 currOfs = s.tileStreamCurrOfs[tileInBin];
++                const S32 spaceLeft = -currOfs & (CR_TILE_SEG_SIZE - 1);
++                S32 outOfs = emitInTile;
++                if (outOfs < spaceLeft)
++                    outOfs += currOfs;
++                else
++                {
++                    const S32 allocLo = firstAllocSeg + (S32)s.tileAllocPrefixSum[tileInBin];
++                    outOfs += (allocLo << CR_TILE_SEG_LOG2) - spaceLeft;
++                }
++
++                // Write.
++                const S32 queueIdx = warpInTile * 32 + threadInWarp;
++                const S32 emitTri = s.triQueue[(triQueueReadPos + queueIdx) & (CR_COARSE_QUEUE_SIZE - 1)];
++                tileSegData[outOfs] = emitTri;
++            }
++
++            //------------------------------------------------------------------------
++            // Patch.
++            //------------------------------------------------------------------------
++            for (S32 i = NQ - 1 - thrInBlock; i < totalAllocs; i += NQ)
++            {
++                S32 segIdx = firstAllocSeg + i;
++                tileSegNext[segIdx] = segIdx + 1;
++                tileSegCount[segIdx] = CR_TILE_SEG_SIZE;
++            }
++            sycl::group_barrier(c.grp);
++
++            // Tile per thread: fix the previous segment's next-pointer and update the current offsets.
++            for (S32 tileInBin = NQ - 1 - thrInBlock; tileInBin < CR_BIN_SQR; tileInBin += NQ)
++            {
++                const S32 oldOfs = s.tileStreamCurrOfs[tileInBin];
++                S32 newOfs = oldOfs + (S32)s.warpEmitPrefixSum[(CR_COARSE_WARPS - 1) * MASKSTRIDE + tileInBin];
++                const S32 allocLo = (S32)s.tileAllocPrefixSum[tileInBin];
++                const S32 allocHi = (S32)s.tileAllocPrefixSum[tileInBin + 1];
++                if (allocLo != allocHi)
++                {
++                    S32* nextPtr = &tileSegNext[(oldOfs - 1) >> CR_TILE_SEG_LOG2];
++                    if (oldOfs < 0)
++                        nextPtr = &tileFirstSeg[binTileIdx + globalTileIdx(tileInBin, p.widthTiles)];
++                    *nextPtr = firstAllocSeg + allocLo;
++                    newOfs--;
++                    newOfs &= CR_TILE_SEG_SIZE - 1;
++                    newOfs |= (firstAllocSeg + allocHi - 1) << CR_TILE_SEG_LOG2;
++                    newOfs++;
++                }
++                s.tileStreamCurrOfs[tileInBin] = newOfs;
++            }
++
++            // Advance the queue read pointer. The queue becoming empty means the bin is done.
++            triQueueReadPos += NQ;
++        } while (triQueueReadPos < triQueueWritePos);
++
++        // Tile per thread: fix next-pointer and count of the last segment; count active tiles.
++        sycl::group_barrier(c.grp);
++        for (S32 tileInBinBase = 0; tileInBinBase < CR_BIN_SQR; tileInBinBase += NQ)
++        {
++            const S32 tileInBin = tileInBinBase + thrInBlock;
++            const bool act = (tileInBin < CR_BIN_SQR);
++            const U32 actMask = ballot(c.sg, act);
++            if (act)
++            {
++                const S32 tileX = tileInBin & (CR_BIN_SIZE - 1);
++                const S32 tileY = tileInBin >> CR_BIN_LOG2;
++                const bool force = (p.deferredClear != 0) && (tileX <= maxTileXInBin) && (tileY <= maxTileYInBin);
++                const S32 ofs = s.tileStreamCurrOfs[tileInBin];
++                const S32 segIdx = (ofs - 1) >> CR_TILE_SEG_LOG2;
++                const S32 segCount = ofs & (CR_TILE_SEG_SIZE - 1);
++                if (ofs >= 0)
++                    tileSegNext[segIdx] = -1;
++                else if (force)
++                {
++                    s.tileStreamCurrOfs[tileInBin] = 0;
++                    tileFirstSeg[binTileIdx + tileX + tileY * p.widthTiles] = -1;
++                }
++                if (segCount != 0)
++                    tileSegCount[segIdx] = segCount;
++                const U32 res = ballotSync(c.sg, actMask, ofs >= 0 || force);
++                if (c.lane == 0)
++                    s.scanTemp[(tileInBin >> 5) + 16] = (U32)popc(res);
++            }
++        }
++
++        // First warp: scan-8; one thread allocates space for the active tiles.
++        sycl::group_barrier(c.grp);
++        const bool scan8 = (thrInBlock < CR_BIN_SQR / 32);
++        if (c.warp == 0)
++        {
++            U32* v = &s.scanTemp[thrInBlock + 16];
++            U32 sum = scan8 ? v[0] : 0u;
++            if (CR_BIN_SQR > 1 * 32) { if (scan8) sum += v[-1]; syncWarp(c.sg); v[0] = sum; syncWarp(c.sg); }
++            if (CR_BIN_SQR > 2 * 32) { if (scan8) sum += v[-2]; syncWarp(c.sg); v[0] = sum; syncWarp(c.sg); }
++            if (CR_BIN_SQR > 4 * 32) { if (scan8) sum += v[-4]; syncWarp(c.sg); v[0] = sum; syncWarp(c.sg); }
++            if (scan8 && thrInBlock == CR_BIN_SQR / 32 - 1)
++                s.firstActiveIdx[0] = (U32)atomicAddG(&atomics.numActiveTiles, (S32)sum);
++        }
++
++        // Tile per thread: output active tiles.
++        sycl::group_barrier(c.grp);
++        for (S32 tileInBinBase = 0; tileInBinBase < CR_BIN_SQR; tileInBinBase += NQ)
++        {
++            const S32 tileInBin = tileInBinBase + thrInBlock;
++            const bool act = (tileInBin < CR_BIN_SQR) && (s.tileStreamCurrOfs[tileInBin] >= 0);
++            const U32 actMask = ballot(c.sg, act);
++            if (act)
++            {
++                S32 activeIdx = (S32)s.firstActiveIdx[0];
++                activeIdx += (S32)s.scanTemp[(tileInBin >> 5) + 15];
++                activeIdx += popc(actMask & laneMaskLt(c.lane));
++                activeTiles[activeIdx] = binTileIdx + globalTileIdx(tileInBin, p.widthTiles);
++            }
++        }
++        sycl::group_barrier(c.grp);
++    }
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_stage_fine.h b/csrc/common/cudaraster/sycl/cr_stage_fine.h
+new file mode 100644
+index 0000000..bbf0279
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_stage_fine.h
+@@ -0,0 +1,347 @@
++// SYCL port of FineRaster.inl (fine stage): one sub-group (warp) per tile at a time. Each lane owns two pixels of the
++// 8x8 tile; fragments are distributed to lanes, depth-tested against the tile's depth buffer, and the winning
++// triangle id is written to the color buffer.
++//
++// The ROP (executeROP) keeps the CUDA semantics: among the fragments of one step that target a pixel, the minimal
++// depth wins, and among equal minimal depths the highest lane wins. Across steps a later equal depth replaces the
++// color. Warp-level collectives are called by every lane; per-lane work is predicated (live masks).
++
++#pragma once
++#include "cr_ctx.h"
++#include "cr_stage_setup.h"
++#include "cr_cover.h"
++
++namespace CR
++{
++
++struct FineSLM
++{
++    U64* lut;           // [CR_COVER8X8_LUT_SIZE] (shared by the work-group)
++    U32* tileColor;     // [CR_FINE_MAX_WARPS][CR_TILE_SQR]
++    U32* tileDepth;     // [CR_FINE_MAX_WARPS][CR_TILE_SQR]
++    U32* triDataIdx;    // [CR_FINE_MAX_WARPS][64]
++    U64* triangleCov;   // [CR_FINE_MAX_WARPS][64]
++    U32* triangleFrag;  // [CR_FINE_MAX_WARPS][64]
++    U32* temp;          // [CR_FINE_MAX_WARPS][80]
++};
++
++inline U32 scan32Value(const CRCtx& c, U32 value, U32* temp)
++{
++    const U32 lane = c.lane;
++    syncWarp(c.sg);
++    temp[lane + 16] = value; syncWarp(c.sg);
++    value += temp[lane + 16 - 1]; syncWarp(c.sg); temp[lane + 16] = value; syncWarp(c.sg);
++    value += temp[lane + 16 - 2]; syncWarp(c.sg); temp[lane + 16] = value; syncWarp(c.sg);
++    value += temp[lane + 16 - 4]; syncWarp(c.sg); temp[lane + 16] = value; syncWarp(c.sg);
++    value += temp[lane + 16 - 8]; syncWarp(c.sg); temp[lane + 16] = value; syncWarp(c.sg);
++    value += temp[lane + 16 - 16]; syncWarp(c.sg); temp[lane + 16] = value; syncWarp(c.sg);
++    return value;
++}
++
++// initTileZMax / updateTileZMax from FineRaster.inl.
++inline void updateTileZMax(const CRCtx& c, U32& tileZMax, bool& tileZUpd, const U32* tileDepth, U32* temp)
++{
++    const U32 lane = c.lane;
++    // Entry is warp-coherent.
++    if (anySync(c.sg, ~0u, tileZUpd))
++    {
++        U32 z = sycl::max(tileDepth[lane], tileDepth[lane + 32]); syncWarp(c.sg);
++        temp[lane + 16] = z; syncWarp(c.sg);
++        z = sycl::max(z, temp[lane + 16 - 1]);  syncWarp(c.sg); temp[lane + 16] = z; syncWarp(c.sg);
++        z = sycl::max(z, temp[lane + 16 - 2]);  syncWarp(c.sg); temp[lane + 16] = z; syncWarp(c.sg);
++        z = sycl::max(z, temp[lane + 16 - 4]);  syncWarp(c.sg); temp[lane + 16] = z; syncWarp(c.sg);
++        z = sycl::max(z, temp[lane + 16 - 8]);  syncWarp(c.sg); temp[lane + 16] = z; syncWarp(c.sg);
++        z = sycl::max(z, temp[lane + 16 - 16]); syncWarp(c.sg); temp[lane + 16] = z; syncWarp(c.sg);
++        tileZMax = temp[47];
++        tileZUpd = false;
++    }
++}
++
++// Fetch the triangle record of this lane's fragment-list entry, then advance the segment chain.
++struct FineTri
++{
++    S32 triIdx;
++    S32 dataIdx;
++    U32 hdr[4];   // CRTriangleHeader as (v0 pair, v1 pair, v2 pair, misc)
++};
++
++inline void fineGetTriangle(const CRParams& p, S32 bz, U32 lane, S32& segment, FineTri& out)
++{
++    const CRTriangleHeader* triHeaderPtr = (const CRTriangleHeader*)p.triHeader + (size_t)bz * p.maxSubtris;
++    const S32* tileSegData = (const S32*)p.tileSegData + (size_t)p.maxTileSegs * CR_TILE_SEG_SIZE * bz;
++    const S32* tileSegNext = (const S32*)p.tileSegNext + (size_t)p.maxTileSegs * bz;
++    const S32* tileSegCount = (const S32*)p.tileSegCount + (size_t)p.maxTileSegs * bz;
++    if ((S32)lane >= tileSegCount[segment])
++    {
++        out.triIdx = -1;
++        out.dataIdx = -1;
++        out.hdr[0] = out.hdr[1] = out.hdr[2] = out.hdr[3] = 0;
++    }
++    else
++    {
++        S32 subtriIdx = tileSegData[segment * CR_TILE_SEG_SIZE + (S32)lane];
++        out.triIdx = subtriIdx >> 3;
++        out.dataIdx = out.triIdx;
++        subtriIdx &= 7;
++        if (subtriIdx != 7)
++            out.dataIdx = (S32)triHeaderPtr[out.triIdx].misc + subtriIdx;
++        const CRTriangleHeader& h = triHeaderPtr[out.dataIdx];
++        out.hdr[0] = prmt_pack16((U32)(U16)h.v0x, (U32)(U16)h.v0y);
++        out.hdr[1] = prmt_pack16((U32)(U16)h.v1x, (U32)(U16)h.v1y);
++        out.hdr[2] = prmt_pack16((U32)(U16)h.v2x, (U32)(U16)h.v2y);
++        out.hdr[3] = h.misc;
++    }
++    segment = tileSegNext[segment];
++}
++
++inline U64 trianglePixelCoverage(const CRParams& p, const U32* hdr, S32 tileX, S32 tileY, const U64* lut)
++{
++    S32 baseX = (tileX << (CR_TILE_LOG2 + CR_SUBPIXEL_LOG2)) - ((p.widthPixelsVp - 1) << (CR_SUBPIXEL_LOG2 - 1));
++    S32 baseY = (tileY << (CR_TILE_LOG2 + CR_SUBPIXEL_LOG2)) - ((p.heightPixelsVp - 1) << (CR_SUBPIXEL_LOG2 - 1));
++
++    // Extract S16 vertex positions while subtracting tile coordinates.
++    S32 v0x  = sub_s16lo_s16lo((S32)hdr[0], baseX);
++    S32 v0y  = sub_s16hi_s16lo((S32)hdr[0], baseY);
++    S32 v01x = sub_s16lo_s16lo((S32)hdr[1], (S32)hdr[0]);
++    S32 v01y = sub_s16hi_s16hi((S32)hdr[1], (S32)hdr[0]);
++    S32 v20x = sub_s16lo_s16lo((S32)hdr[0], (S32)hdr[2]);
++    S32 v20y = sub_s16hi_s16hi((S32)hdr[0], (S32)hdr[2]);
++
++    // Extract flip bits.
++    U32 f01 = (hdr[3] >> 6) & 0x3C;
++    U32 f12 = (hdr[3] >> 2) & 0x3C;
++    U32 f20 = (hdr[3] << 2) & 0x3C;
++
++    U64 c01 = cover8x8_exact_fast(v0x, v0y, v01x, v01y, f01, lut);
++    U64 c12 = cover8x8_exact_fast(v0x + v01x, v0y + v01y, -v01x - v20x, -v01y - v20y, f12, lut);
++    U64 c20 = cover8x8_exact_fast(v0x, v0y, v20x, v20y, f20, lut);
++    return c01 & c12 & c20;
++}
++
++inline S32 findBit(U64 mask, S32 idx)
++{
++    U32 x = getLo(mask);
++    S32 pop = popc(x);
++    bool p = (pop <= idx);
++    if (p) x = getHi(mask);
++    if (p) idx -= pop;
++    S32 bit = p ? 32 : 0;
++    pop = popc(x & 0x0000ffffu);
++    p = (pop <= idx);
++    if (p) x >>= 16;
++    if (p) bit += 16;
++    if (p) idx -= pop;
++    U32 tmp = x & 0x000000ffu;
++    pop = popc(tmp);
++    p = (pop <= idx);
++    if (p) tmp = x & 0x0000ff00u;
++    if (p) idx -= pop;
++    return findLeadingOne(tmp) + bit - idx;
++}
++
++// Single-sample ROP for one step. live: this lane has a fragment that passed the z pre-test.
++inline void executeROP(const CRCtx& c, bool live, U32 color, U32 depth, U32* pColor, U32* pDepth)
++{
++    if (live)
++        atomicMinL(pDepth, depth);
++    syncWarp(c.sg);
++    const bool act = live && (depth == *pDepth);
++    syncWarp(c.sg);
++    if (act)
++        *pDepth = 0;
++    syncWarp(c.sg);
++    if (act)
++        atomicMaxL(pDepth, c.lane);
++    syncWarp(c.sg);
++    if (act && *pDepth == c.lane)
++    {
++        *pDepth = depth;
++        *pColor = color;
++    }
++    syncWarp(c.sg);
++}
++
++// Fine stage for one warp. The LUT must have been built and the work-group synchronised beforehand.
++inline void fineRasterWarp(const CRCtx& c, const CRParams& p, FineSLM& s)
++{
++    const S32 bz = (S32)c.bz;
++    CRAtomics& atomics = p.atomics[bz];
++    const CRTriangleData* triData = (const CRTriangleData*)p.triData + (size_t)bz * p.maxSubtris;
++    const S32* activeTiles = (const S32*)p.activeTiles + CR_MAXTILES_SQR * bz;
++    const S32* tileFirstSeg = (const S32*)p.tileFirstSeg + CR_MAXTILES_SQR * bz;
++
++    const U32 lane = c.lane;
++    U32* tileColor = s.tileColor + c.warp * CR_TILE_SQR;
++    U32* tileDepth = s.tileDepth + c.warp * CR_TILE_SQR;
++    U32* triDataIdx = s.triDataIdx + c.warp * 64;
++    U64* triangleCov = s.triangleCov + c.warp * 64;
++    U32* triangleFrag = s.triangleFrag + c.warp * 64;
++    U32* temp = s.temp + c.warp * 80;
++
++    if (atomics.numSubtris > p.maxSubtris || atomics.numBinSegs > p.maxBinSegs || atomics.numTileSegs > p.maxTileSegs)
++        return;
++
++    temp[lane] = 0; // First 16 elements of temp are always zero.
++
++    const U32 strideX = (U32)p.strideX;
++    const U32 strideY = (U32)p.strideY;
++    U32* pColorBase = (U32*)p.colorBuffer + (size_t)strideX * strideY * bz;
++    U32* pDepthBase = (U32*)p.depthBuffer + (size_t)strideX * strideY * bz;
++
++    // Loop over tiles.
++    for (;;)
++    {
++        // Pick a tile.
++        if (lane == 0)
++            temp[16] = (U32)atomicAddG(&atomics.fineCounter, 1);
++        syncWarp(c.sg);
++        const S32 activeIdx = (S32)temp[16];
++        if (activeIdx >= atomics.numActiveTiles)
++            break; // Warp-uniform.
++
++        const S32 tileIdx = activeTiles[activeIdx];
++        S32 segment = tileFirstSeg[tileIdx];
++        const S32 tileY = tileIdx / p.widthTiles;
++        const S32 tileX = tileIdx - tileY * p.widthTiles;
++        const S32 px = (tileX << CR_TILE_LOG2) + (S32)(lane & (CR_TILE_SIZE - 1));
++        const S32 py = (tileY << CR_TILE_LOG2) + (S32)(lane >> CR_TILE_LOG2);
++
++        // Per-tile state.
++        S32 triRead = 0, triWrite = 0;
++        U32 fragRead = 0, fragWrite = 0;
++        if (lane == 0)
++            triangleFrag[63] = 0; // "Previous triangle".
++
++        // Deferred clear => clear the tile; otherwise read it from the framebuffer.
++        if (p.deferredClear)
++        {
++            tileColor[lane] = p.clearColor;
++            tileDepth[lane] = p.clearDepth;
++            tileColor[lane + 32] = p.clearColor;
++            tileDepth[lane + 32] = p.clearDepth;
++        }
++        else
++        {
++            tileColor[lane] = pColorBase[px + strideX * py];
++            tileDepth[lane] = pDepthBase[px + strideX * py];
++            tileColor[lane + 32] = pColorBase[px + strideX * (py + 4)];
++            tileDepth[lane + 32] = pDepthBase[px + strideX * (py + 4)];
++        }
++
++        U32 tileZMax = CR_DEPTH_MAX;
++        bool tileZUpd = (sycl::min(tileDepth[lane], tileDepth[lane + 32]) < tileZMax);
++
++        // Process fragments.
++        for (;;)
++        {
++            // Queue more fragments?
++            if ((S32)(fragWrite - fragRead) < 32 && segment >= 0)
++            {
++                updateTileZMax(c, tileZMax, tileZUpd, tileDepth, temp);
++                // Read triangles.
++                do
++                {
++                    FineTri tri;
++                    fineGetTriangle(p, bz, lane, segment, tri);
++                    // Early z cull.
++                    if (tri.triIdx >= 0)
++                    {
++                        const U32 zmin = tri.hdr[3] & 0xFFFFF000u;
++                        if (zmin > tileZMax)
++                            tri.triIdx = -1;
++                    }
++                    // Determine coverage.
++                    const U64 coverage = trianglePixelCoverage(p, tri.hdr, tileX, tileY, s.lut);
++                    const S32 pop = (tri.triIdx == -1) ? 0 : popc64(coverage);
++
++                    // Fragment count scan.
++                    U32 frag = scan32Value(c, (U32)pop, temp);
++                    frag += fragWrite; // Now the cumulative fragment count.
++                    fragWrite += temp[47];
++
++                    // Queue non-empty triangles.
++                    const U32 goodMask = ballot(c.sg, pop != 0);
++                    if (pop != 0)
++                    {
++                        const S32 idx = (triWrite + popc(goodMask & laneMaskLt(lane))) & 63;
++                        triDataIdx[idx] = (U32)tri.dataIdx;
++                        triangleFrag[idx] = frag;
++                        triangleCov[idx] = coverage;
++                    }
++                    triWrite += popc(goodMask);
++                } while ((S32)(fragWrite - fragRead) < 32 && segment >= 0);
++            }
++            syncWarp(c.sg);
++
++            // End of segment?
++            if (fragRead == fragWrite)
++                break; // Warp-uniform.
++
++            // Clear triangle boundaries.
++            temp[lane + 16] = 0;
++            syncWarp(c.sg);
++
++            // Tag triangle boundaries.
++            if (triRead + (S32)lane < triWrite)
++            {
++                S32 idx = (S32)(triangleFrag[(triRead + (S32)lane) & 63] - fragRead);
++                if (idx <= 32)
++                    temp[idx + 16 - 1] = 1;
++            }
++            syncWarp(c.sg);
++
++            const U32 ropLaneIdx = lane;
++            const U32 boundaryMask = ballot(c.sg, temp[ropLaneIdx + 16] != 0);
++
++            // Distribute fragments.
++            const bool hasFragment = (S32)ropLaneIdx < (S32)(fragWrite - fragRead);
++            const U32 fragmentMask = ballot(c.sg, hasFragment);
++            (void)fragmentMask;
++
++            S32 triBufIdx = (triRead + popc(boundaryMask & laneMaskLt(lane))) & 63;
++            S32 pixelInTile = 0;
++            S32 dataIdx = 0;
++            U32 depth = 0;
++            U32 color = 0;
++            bool zkill = true;
++            if (hasFragment)
++            {
++                S32 fragIdx = (S32)add_sub(fragRead, ropLaneIdx, triangleFrag[(triBufIdx - 1) & 63]);
++                U64 coverage = triangleCov[triBufIdx];
++                pixelInTile = findBit(coverage, fragIdx);
++                dataIdx = (S32)triDataIdx[triBufIdx];
++
++                // Determine pixel position.
++                U32 pixelX = (U32)(tileX << CR_TILE_LOG2) + (U32)(pixelInTile & 7);
++                U32 pixelY = (U32)(tileY << CR_TILE_LOG2) + (U32)(pixelInTile >> 3);
++
++                // Depth test.
++                const CRTriangleData& td = triData[dataIdx];
++                depth = td.zx * pixelX + td.zy * pixelY + td.zb;
++                color = td.id;
++                zkill = false;
++                const U32 oldDepth = tileDepth[pixelInTile];
++                if (depth > oldDepth)
++                    zkill = true;
++                else if (oldDepth == tileZMax)
++                    tileZUpd = true; // We are replacing the previous zmax => need to update.
++            }
++            // Winners among the live fragments. Lanes without a live fragment still take part in the barriers.
++            const bool live = hasFragment && !zkill;
++            executeROP(c, live, color, depth, live ? &tileColor[pixelInTile] : &tileColor[0],
++                       live ? &tileDepth[pixelInTile] : &tileDepth[0]);
++
++            // Update counters.
++            fragRead = sycl::min(fragRead + 32, fragWrite);
++            triRead += popc(boundaryMask);
++        }
++
++        // Write the tile back to the framebuffer.
++        pColorBase[px + strideX * py] = tileColor[lane];
++        pDepthBase[px + strideX * py] = tileDepth[lane];
++        pColorBase[px + strideX * (py + 4)] = tileColor[lane + 32];
++        pDepthBase[px + strideX * (py + 4)] = tileDepth[lane + 32];
++    }
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_stage_setup.h b/csrc/common/cudaraster/sycl/cr_stage_setup.h
+new file mode 100644
+index 0000000..0a39b43
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_stage_setup.h
+@@ -0,0 +1,391 @@
++// SYCL port of TriangleSetup.inl (triangle setup stage). Output contract is identical to the CUDA stage: per
++// subtriangle, a CRTriangleHeader (packed 16-bit vertices, flip bits, zmin) and a CRTriangleData (depth plane
++// equation and triangle id), plus a per-task subtriangle count.
++
++#pragma once
++#include "cr_ctx.h"
++
++namespace CR
++{
++
++inline void snapTriangle(const CRParams& p, const sycl::float4& v0, const sycl::float4& v1, const sycl::float4& v2,
++                         S32* p0, S32* p1, S32* p2, F32* rcpW, S32* lo, S32* hi)
++{
++    F32 viewScaleX = (F32)(p.widthPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++    F32 viewScaleY = (F32)(p.heightPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++    rcpW[0] = 1.0f / v0.w();
++    rcpW[1] = 1.0f / v1.w();
++    rcpW[2] = 1.0f / v2.w();
++    p0[0] = f32_to_s32_sat(v0.x() * rcpW[0] * viewScaleX);
++    p0[1] = f32_to_s32_sat(v0.y() * rcpW[0] * viewScaleY);
++    p1[0] = f32_to_s32_sat(v1.x() * rcpW[1] * viewScaleX);
++    p1[1] = f32_to_s32_sat(v1.y() * rcpW[1] * viewScaleY);
++    p2[0] = f32_to_s32_sat(v2.x() * rcpW[2] * viewScaleX);
++    p2[1] = f32_to_s32_sat(v2.y() * rcpW[2] * viewScaleY);
++    lo[0] = min_min(p0[0], p1[0], p2[0]);
++    lo[1] = min_min(p0[1], p1[1], p2[1]);
++    hi[0] = max_max(p0[0], p1[0], p2[0]);
++    hi[1] = max_max(p0[1], p1[1], p2[1]);
++}
++
++inline U32 cover8x8_selectFlips(S32 dx, S32 dy)
++{
++    U32 flips = 0;
++    if (dy > 0 || (dy == 0 && dx <= 0))
++        flips ^= (1 << CR_FLIPBIT_FLIP_X) ^ (1 << CR_FLIPBIT_FLIP_Y) ^ (1 << CR_FLIPBIT_COMPL);
++    if (dx > 0)
++        flips ^= (1 << CR_FLIPBIT_FLIP_X) ^ (1 << CR_FLIPBIT_FLIP_Y);
++    if (sycl::abs(dx) < sycl::abs(dy))
++        flips ^= (1 << CR_FLIPBIT_SWAP_XY) ^ (1 << CR_FLIPBIT_FLIP_Y);
++    return flips;
++}
++
++// Returns true if the triangle covers at least one sample. d1, d2, area are outputs.
++inline bool prepareTriangle(const CRParams& p, const S32* p0, const S32* p1, const S32* p2, const S32* lo, const S32* hi,
++                            S32* d1, S32* d2, S32& area)
++{
++    d1[0] = p1[0] - p0[0];
++    d1[1] = p1[1] - p0[1];
++    d2[0] = p2[0] - p0[0];
++    d2[1] = p2[1] - p0[1];
++    area = d1[0] * d2[1] - d1[1] * d2[0];
++    if (area == 0)
++        return false; // Degenerate.
++    if (area < 0 && (p.renderModeFlags & 1u /* RenderModeFlag_EnableBackfaceCulling */) != 0)
++        return false; // Backfacing.
++
++    S32 sampleSize = 1 << CR_SUBPIXEL_LOG2;
++    S32 biasX = (p.widthPixelsVp << (CR_SUBPIXEL_LOG2 - 1)) - (sampleSize >> 1);
++    S32 biasY = (p.heightPixelsVp << (CR_SUBPIXEL_LOG2 - 1)) - (sampleSize >> 1);
++    S32 lox = (S32)add_add((U32)lo[0], (U32)(sampleSize - 1), (U32)biasX) & -sampleSize;
++    S32 loy = (S32)add_add((U32)lo[1], (U32)(sampleSize - 1), (U32)biasY) & -sampleSize;
++    S32 hix = (hi[0] + biasX) & -sampleSize;
++    S32 hiy = (hi[1] + biasY) & -sampleSize;
++    if (lox > hix || loy > hiy)
++        return false; // Between pixels.
++
++    S32 diff = (S32)add_sub((U32)hix, (U32)hiy, (U32)lox) - loy;
++    if (diff <= sampleSize)
++    {
++        S32 t0x = (S32)add_sub((U32)p0[0], (U32)biasX, (U32)lox), t0y = (S32)add_sub((U32)p0[1], (U32)biasY, (U32)loy);
++        S32 t1x = (S32)add_sub((U32)p1[0], (U32)biasX, (U32)lox), t1y = (S32)add_sub((U32)p1[1], (U32)biasY, (U32)loy);
++        S32 t2x = (S32)add_sub((U32)p2[0], (U32)biasX, (U32)lox), t2y = (S32)add_sub((U32)p2[1], (U32)biasY, (U32)loy);
++        S32 e0 = t0x * t1y - t0y * t1x;
++        S32 e1 = t1x * t2y - t1y * t2x;
++        S32 e2 = t2x * t0y - t2y * t0x;
++        if (area < 0)
++        {
++            e0 = -e0;
++            e1 = -e1;
++            e2 = -e2;
++        }
++        if (e0 < 0 || e1 < 0 || e2 < 0)
++        {
++            if (diff == 0)
++                return false; // Between pixels.
++            t0x = (S32)add_sub((U32)p0[0], (U32)biasX, (U32)hix); t0y = (S32)add_sub((U32)p0[1], (U32)biasY, (U32)hiy);
++            t1x = (S32)add_sub((U32)p1[0], (U32)biasX, (U32)hix); t1y = (S32)add_sub((U32)p1[1], (U32)biasY, (U32)hiy);
++            t2x = (S32)add_sub((U32)p2[0], (U32)biasX, (U32)hix); t2y = (S32)add_sub((U32)p2[1], (U32)biasY, (U32)hiy);
++            e0 = t0x * t1y - t0y * t1x;
++            e1 = t1x * t2y - t1y * t2x;
++            e2 = t2x * t0y - t2y * t0x;
++            if (area < 0)
++            {
++                e0 = -e0;
++                e1 = -e1;
++                e2 = -e2;
++            }
++            if (e0 < 0 || e1 < 0 || e2 < 0)
++                return false; // Between pixels.
++        }
++    }
++    return true; // Visible.
++}
++
++// setupPleq: plane equation (x, y, z) coefficients for the value triple at the sample grid, as in Util.inl.
++inline void setupPleq(const sycl::float3& values, const S32* v0, const S32* d1, const S32* d2, F32 areaRcp, U32* pleq)
++{
++    F32 mx = sycl::fmax(sycl::fmax(values.x(), values.y()), values.z());
++    S32 sh = sycl::min(sycl::max((sycl::bit_cast<S32>(mx) >> 23) - (127 + 22), 0), 8);
++    S32 t0 = (S32)((U32)values.x() >> sh);
++    S32 t1 = (S32)((U32)values.y() >> sh) - t0;
++    S32 t2 = (S32)((U32)values.z() >> sh) - t0;
++    U32 rcpMant = (sycl::bit_cast<U32>(areaRcp) & 0x007FFFFFu) | 0x00800000u;
++    S32 rcpShift = (23 + 127) - (S32)(sycl::bit_cast<U32>(areaRcp) >> 23);
++    S64 xc = ((S64)t1 * d2[1] - (S64)t2 * d1[1]) * (S64)rcpMant;
++    S64 yc = ((S64)t2 * d1[0] - (S64)t1 * d2[0]) * (S64)rcpMant;
++    pleq[0] = (U32)(xc >> (rcpShift - (sh + CR_SUBPIXEL_LOG2)));
++    pleq[1] = (U32)(yc >> (rcpShift - (sh + CR_SUBPIXEL_LOG2)));
++    S32 centerX = (v0[0] * 2 + min_min(d1[0], d2[0], 0) + max_max(d1[0], d2[0], 0)) >> (CR_SUBPIXEL_LOG2 + 1);
++    S32 centerY = (v0[1] * 2 + min_min(d1[1], d2[1], 0) + max_max(d1[1], d2[1], 0)) >> (CR_SUBPIXEL_LOG2 + 1);
++    S32 vcx = v0[0] - (centerX << CR_SUBPIXEL_LOG2);
++    S32 vcy = v0[1] - (centerY << CR_SUBPIXEL_LOG2);
++    pleq[2] = (U32)t0 << sh;
++    pleq[2] -= (U32)(((xc >> 13) * vcx + (yc >> 13) * vcy) >> (rcpShift - (sh + 13)));
++    pleq[2] -= pleq[0] * (U32)centerX + pleq[1] * (U32)centerY;
++}
++
++inline void setupTriangle(const CRParams& p, CRTriangleHeader* th, CRTriangleData* td, S32 triId, F32 v0z, F32 v1z, F32 v2z,
++                          S32* p0, S32* p1, S32* p2, F32* rcpW, S32* d1, S32* d2, S32 area)
++{
++    // Swap vertices 1 and 2 if area is negative (only reached when backface culling is disabled).
++    if (area < 0)
++    {
++        swapT(d1[0], d2[0]); swapT(d1[1], d2[1]);
++        swapT(p1[0], p2[0]); swapT(p1[1], p2[1]);
++        swapT(v1z, v2z);
++        swapT(rcpW[1], rcpW[2]);
++        area = -area;
++    }
++    S32 wv0x = p0[0] + (p.widthPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++    S32 wv0y = p0[1] + (p.heightPixelsVp << (CR_SUBPIXEL_LOG2 - 1));
++
++    F32 zcoef = (F32)(CR_DEPTH_MAX - CR_DEPTH_MIN) * 0.5f;
++    F32 zbias = (F32)(CR_DEPTH_MAX + CR_DEPTH_MIN) * 0.5f;
++    sycl::float3 zvert((v0z * zcoef) * rcpW[0] + zbias,
++                       (v1z * zcoef) * rcpW[1] + zbias,
++                       (v2z * zcoef) * rcpW[2] + zbias);
++    S32 zv0[2] = { wv0x - (1 << (CR_SUBPIXEL_LOG2 - 1)), wv0y - (1 << (CR_SUBPIXEL_LOG2 - 1)) };
++    U32 zpleq[3];
++    setupPleq(zvert, zv0, d1, d2, 1.0f / (F32)area, zpleq);
++    U32 zmin = f32_to_u32_sat(sycl::fmin(sycl::fmin(zvert.x(), zvert.y()), zvert.z()) - (F32)CR_LERP_ERROR(0));
++
++    td->zx = zpleq[0];
++    td->zy = zpleq[1];
++    td->zb = zpleq[2];
++    td->id = (U32)triId;
++
++    U32 f01 = cover8x8_selectFlips(d1[0], d1[1]);
++    U32 f12 = cover8x8_selectFlips(d2[0] - d1[0], d2[1] - d1[1]);
++    U32 f20 = cover8x8_selectFlips(-d2[0], -d2[1]);
++
++    th->v0x = (S16)p0[0];
++    th->v0y = (S16)p0[1];
++    th->v1x = (S16)p1[0];
++    th->v1y = (S16)p1[1];
++    th->v2x = (S16)p2[0];
++    th->v2y = (S16)p2[1];
++    th->misc = (zmin & 0xfffff000u) | (f01 << 6) | (f12 << 2) | (f20 >> 2);
++}
++
++// clipPolygonWithPlane / clipTriangleWithFrustum from Util.inl. Vertices are float4 in (x, y, z, w) order.
++inline S32 clipPolygonWithPlane(F32* baryOut, const F32* baryIn, S32 numIn, F32 v0, F32 v1, F32 v2)
++{
++    S32 numOut = 0;
++    if (numIn >= 3)
++    {
++        S32 ai = (numIn - 1) * 2;
++        F32 av = v0 + v1 * baryIn[ai + 0] + v2 * baryIn[ai + 1];
++        for (S32 bi = 0; bi < numIn * 2; bi += 2)
++        {
++            F32 bv = v0 + v1 * baryIn[bi + 0] + v2 * baryIn[bi + 1];
++            if (av * bv < 0.0f)
++            {
++                F32 bc = av / (av - bv);
++                F32 ac = 1.0f - bc;
++                baryOut[numOut + 0] = baryIn[ai + 0] * ac + baryIn[bi + 0] * bc;
++                baryOut[numOut + 1] = baryIn[ai + 1] * ac + baryIn[bi + 1] * bc;
++                numOut += 2;
++            }
++            if (bv >= 0.0f)
++            {
++                baryOut[numOut + 0] = baryIn[bi + 0];
++                baryOut[numOut + 1] = baryIn[bi + 1];
++                numOut += 2;
++            }
++            ai = bi;
++            av = bv;
++        }
++    }
++    return (numOut >> 1);
++}
++
++inline S32 clipTriangleWithFrustum(F32* bary, const F32* v0, const F32* v1, const F32* v2, const F32* d1, const F32* d2)
++{
++    S32 num = 3;
++    bary[0] = 0.0f, bary[1] = 0.0f;
++    bary[2] = 1.0f, bary[3] = 0.0f;
++    bary[4] = 0.0f, bary[5] = 1.0f;
++    for (int axis = 0; axis < 3; axis++)
++    {
++        if ((v0[3] < sycl::fabs(v0[axis])) | (v1[3] < sycl::fabs(v1[axis])) | (v2[3] < sycl::fabs(v2[axis])))
++        {
++            F32 temp[18];
++            num = clipPolygonWithPlane(temp, bary, num, v0[3] + v0[axis], d1[3] + d1[axis], d2[3] + d2[axis]);
++            num = clipPolygonWithPlane(bary, temp, num, v0[3] - v0[axis], d1[3] - d1[axis], d2[3] - d2[axis]);
++        }
++    }
++    return num;
++}
++
++// Per-thread triangle setup for one task (one input triangle). Mirrors triangleSetupImpl in TriangleSetup.inl.
++inline void triangleSetupTask(const CRCtx& c, const CRParams& p, S32 imageIdx, S32 taskIdx)
++{
++    const CRImageParams& ip = getImageParams(p, imageIdx);
++    CRAtomics& atomics = p.atomics[imageIdx];
++    const S32* indexBuffer = (const S32*)p.indexBuffer;
++    U8* triSubtris = (U8*)p.triSubtris + imageIdx * p.maxSubtris;
++    CRTriangleHeader* triHeader = (CRTriangleHeader*)p.triHeader + imageIdx * p.maxSubtris;
++    CRTriangleData* triData = (CRTriangleData*)p.triData + imageIdx * p.maxSubtris;
++
++    S32 triIdx = taskIdx;
++    if (!p.instanceMode)
++        triIdx += ip.triOffset;
++
++    if ((U32)triIdx >= (U32)p.numTriangles)
++    {
++        triSubtris[taskIdx] = 0; // Bad triangle index.
++        return;
++    }
++    U32 vidx[3];
++    vidx[0] = (U32)indexBuffer[triIdx * 3 + 0];
++    vidx[1] = (U32)indexBuffer[triIdx * 3 + 1];
++    vidx[2] = (U32)indexBuffer[triIdx * 3 + 2];
++    S32 triId = triIdx + 1;
++    if (vidx[0] >= (U32)p.numVertices || vidx[1] >= (U32)p.numVertices || vidx[2] >= (U32)p.numVertices)
++    {
++        triSubtris[taskIdx] = 0; // Bad vertex index.
++        return;
++    }
++
++    const sycl::float4* vertexBuffer = (const sycl::float4*)p.vertexBuffer;
++    if (p.instanceMode)
++        vertexBuffer += p.numVertices * imageIdx;
++    const sycl::float4* vp0 = vertexBuffer + vidx[0];
++    const sycl::float4* vp1 = vertexBuffer + vidx[1];
++    const sycl::float4* vp2 = vertexBuffer + vidx[2];
++    // Plain float arithmetic on the position components (the CUDA code uses float4 ops with identical rounding).
++    F32 v0x = vp0->x() * p.xs + vp0->w() * p.xo, v0y = vp0->y() * p.ys + vp0->w() * p.yo;
++    F32 v1x = vp1->x() * p.xs + vp1->w() * p.xo, v1y = vp1->y() * p.ys + vp1->w() * p.yo;
++    F32 v2x = vp2->x() * p.xs + vp2->w() * p.xo, v2y = vp2->y() * p.ys + vp2->w() * p.yo;
++    F32 v0z = vp0->z(), v1z = vp1->z(), v2z = vp2->z();
++    F32 v0w = vp0->w(), v1w = vp1->w(), v2w = vp2->w();
++    sycl::float4 v0(v0x, v0y, v0z, v0w), v1(v1x, v1y, v1z, v1w), v2(v2x, v2y, v2z, v2w);
++
++    // Outside view frustum => cull.
++    if (v0w < sycl::fabs(v0x) | v0w < sycl::fabs(v0y) | v0w < sycl::fabs(v0z))
++    {
++        if ((v0w < +v0x & v1w < +v1x & v2w < +v2x) |
++            (v0w < -v0x & v1w < -v1x & v2w < -v2x) |
++            (v0w < +v0y & v1w < +v1y & v2w < +v2y) |
++            (v0w < -v0y & v1w < -v1y & v2w < -v2y) |
++            (v0w < +v0z & v1w < +v1z & v2w < +v2z) |
++            (v0w < -v0z & v1w < -v1z & v2w < -v2z))
++        {
++            triSubtris[taskIdx] = 0;
++            return;
++        }
++    }
++
++    // Inside the view frustum => fast path (the clipper is skipped).
++    if (v0w >= sycl::fmax(sycl::fmax(sycl::fabs(v0x), sycl::fabs(v0y)), sycl::fabs(v0z)) &&
++        v1w >= sycl::fmax(sycl::fmax(sycl::fabs(v1x), sycl::fabs(v1y)), sycl::fabs(v1z)) &&
++        v2w >= sycl::fmax(sycl::fmax(sycl::fabs(v2x), sycl::fabs(v2y)), sycl::fabs(v2z)))
++    {
++        S32 pp0[2], pp1[2], pp2[2], lo[2], hi[2], d1[2], d2[2];
++        F32 rcpW[3];
++        S32 area;
++        snapTriangle(p, v0, v1, v2, pp0, pp1, pp2, rcpW, lo, hi);
++        bool res = prepareTriangle(p, pp0, pp1, pp2, lo, hi, d1, d2, area);
++        triSubtris[taskIdx] = res ? 1 : 0;
++        if (res)
++            setupTriangle(p, &triHeader[taskIdx], &triData[taskIdx], triId, v0z, v1z, v2z, pp0, pp1, pp2, rcpW, d1, d2, area);
++        return;
++    }
++
++    // Clip to the view frustum (barycentric polygon clipping, as in Util.inl).
++    F32 ov0[4] = { v0x, v0y, v0z, v0w };
++    F32 od1[4] = { v1x - v0x, v1y - v0y, v1z - v0z, v1w - v0w };
++    F32 od2[4] = { v2x - v0x, v2y - v0y, v2z - v0z, v2w - v0w };
++    F32 v1a[4] = { v1x, v1y, v1z, v1w };
++    F32 v2a[4] = { v2x, v2y, v2z, v2w };
++    F32 bary[18];
++    S32 numVerts = clipTriangleWithFrustum(bary, ov0, v1a, v2a, od1, od2);
++
++    // Vertex i of the clipped polygon, in the original clip space.
++    auto vertex = [&](S32 i, F32* out)
++    {
++        F32 b0 = bary[i * 2 + 0], b1 = bary[i * 2 + 1];
++        for (int c = 0; c < 4; c++)
++            out[c] = ov0[c] + od1[c] * b0 + od2[c] * b1;
++    };
++    F32 V0[4], V1[4], V2[4];
++    vertex(0, V0);
++    vertex(1, V1);
++    F32 tV1[4] = { V1[0], V1[1], V1[2], V1[3] };
++
++    // Count non-culled subtriangles.
++    S32 numSubtris = 0;
++    for (S32 i = 2; i < numVerts; i++)
++    {
++        vertex(i, V2);
++        S32 pp0[2], pp1[2], pp2[2], lo[2], hi[2], d1[2], d2[2];
++        F32 rcpW[3];
++        S32 area;
++        snapTriangle(p, sycl::float4(V0[0], V0[1], V0[2], V0[3]), sycl::float4(V1[0], V1[1], V1[2], V1[3]),
++                     sycl::float4(V2[0], V2[1], V2[2], V2[3]), pp0, pp1, pp2, rcpW, lo, hi);
++        if (prepareTriangle(p, pp0, pp1, pp2, lo, hi, d1, d2, area))
++            numSubtris++;
++        for (int c = 0; c < 4; c++) V1[c] = V2[c];
++    }
++    triSubtris[taskIdx] = (U8)numSubtris;
++
++    // Multiple subtriangles => allocate a block of triangle records.
++    S32 subtriBase = taskIdx;
++    if (numSubtris > 1)
++    {
++        subtriBase = atomicAddG(&atomics.numSubtris, numSubtris);
++        triHeader[taskIdx].misc = (U32)subtriBase;
++        if (subtriBase + numSubtris > p.maxSubtris)
++            numVerts = 0;
++    }
++
++    // Setup subtriangles.
++    for (int c = 0; c < 4; c++) V1[c] = tV1[c];
++    for (S32 i = 2; i < numVerts; i++)
++    {
++        vertex(i, V2);
++        S32 pp0[2], pp1[2], pp2[2], lo[2], hi[2], d1[2], d2[2];
++        F32 rcpW[3];
++        S32 area;
++        snapTriangle(p, sycl::float4(V0[0], V0[1], V0[2], V0[3]), sycl::float4(V1[0], V1[1], V1[2], V1[3]),
++                     sycl::float4(V2[0], V2[1], V2[2], V2[3]), pp0, pp1, pp2, rcpW, lo, hi);
++        if (prepareTriangle(p, pp0, pp1, pp2, lo, hi, d1, d2, area))
++        {
++            setupTriangle(p, &triHeader[subtriBase], &triData[subtriBase], triId,
++                          V0[2], V1[2], V2[2], pp0, pp1, pp2, rcpW, d1, d2, area);
++            subtriBase++;
++        }
++        for (int c = 0; c < 4; c++) V1[c] = V2[c];
++    }
++}
++
++// Stage entry: maps the thread to a task (range mode: tasks are numbered over the concatenated image ranges;
++// instance mode: one image per block.z), as triangleSetupImpl does.
++inline void triangleSetupImpl(const CRCtx& c, const CRParams& p, S32 setupWarps)
++{
++    S32 taskIdx = (S32)c.tid + 32 * (setupWarps * (S32)c.bx);
++    S32 imageIdx = 0;
++    if (p.instanceMode)
++    {
++        imageIdx = (S32)c.bz;
++        if (taskIdx >= p.numTriangles)
++            return;
++    }
++    else
++    {
++        while (imageIdx < p.numImages)
++        {
++            S32 count = getImageParams(p, imageIdx).triCount;
++            if (taskIdx < count)
++                break;
++            taskIdx -= count;
++            imageIdx += 1;
++        }
++        if (imageIdx == p.numImages)
++            return;
++    }
++    triangleSetupTask(c, p, imageIdx, taskIdx);
++}
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cr_util.h b/csrc/common/cudaraster/sycl/cr_util.h
+new file mode 100644
+index 0000000..d6dc5c2
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cr_util.h
+@@ -0,0 +1,182 @@
++// SYCL (Intel XPU) port of CudaRaster's device helpers (cudaraster/impl/Util.inl).
++//
++// Every PTX-level helper in Util.inl is reproduced with plain integer / float code that has the same bit results.
++// Warp primitives map to sub-group primitives: a CUDA warp is a 32-lane sub-group (the kernels are compiled with
++// reqd_sub_group_size(32)), __ballot_sync / __any_sync / __all_sync become sub-group ballots, and __syncwarp becomes
++// a sub-group barrier. Shared memory is passed as sycl::local_accessor objects.
++//
++// Semantics of the packed PTX ops (from the PTX ISA, video instructions):
++//   .h0/.h1 selects a 16-bit half and extends it according to the instruction type (s32 => sign, u32 => zero).
++//   vsub.T.T.T.add d, a, b, c computes (a - b) + c; the wrappers below keep the Util.inl argument order.
++
++#pragma once
++#include <sycl/sycl.hpp>
++#include <cstdint>
++#include <climits>
++#include "../impl/Defs.hpp"
++#include "../impl/Constants.hpp"
++
++namespace CR
++{
++
++//------------------------------------------------------------------------
++// Lane helpers (sub-group size 32).
++
++inline U32 laneId(const sycl::sub_group& sg) { return (U32)sg.get_local_id()[0]; }
++
++inline U32 laneMaskLt(U32 lane) { return (U32)((1ull << lane) - 1ull); }
++inline U32 laneMaskLe(U32 lane) { return (U32)((2ull << lane) - 1ull); }
++inline U32 laneMaskGt(U32 lane) { return (U32)(~((2ull << lane) - 1ull)); }
++inline U32 laneMaskGe(U32 lane) { return (U32)(~((1ull << lane) - 1ull)); }
++
++// Ballot of a predicate over the sub-group. Every lane of the sub-group must call it (uniform control flow).
++// Each lane contributes its own bit (sub-group size is 32), so the sum equals the bitwise OR.
++inline U32 ballot(const sycl::sub_group& sg, bool pred)
++{
++    const U32 bit = pred ? (1u << (U32)sg.get_local_id()[0]) : 0u;
++    return sycl::reduce_over_group(sg, bit, sycl::plus<U32>());
++}
++
++// __ballot_sync(mask, pred) with the same contract: lanes outside mask contribute zero bits.
++inline U32 ballotSync(const sycl::sub_group& sg, U32 mask, bool pred) { return ballot(sg, pred) & mask; }
++inline bool anySync(const sycl::sub_group& sg, U32 mask, bool pred) { return (ballot(sg, pred) & mask) != 0; }
++inline bool allSync(const sycl::sub_group& sg, U32 mask, bool pred) { return (ballot(sg, pred) & mask) == mask; }
++
++// __syncwarp(mask): sub-group barrier with memory ordering for local memory.
++inline void syncWarp(const sycl::sub_group& sg) { sycl::group_barrier(sg); }
++
++inline int popc(U32 v) { return (int)sycl::popcount(v); }
++inline int popc64(U64 v) { return (int)sycl::popcount(v); }
++
++// bfind.u32: index of the most significant set bit, or -1 when v == 0.
++inline int findLeadingOne(U32 v) { return v == 0 ? -1 : (31 - (int)sycl::clz(v)); }
++
++// True for the lowest active lane (the lane with no active lane below it).
++inline bool singleLane(const sycl::sub_group& sg) { return (ballot(sg, true) & laneMaskLt(laneId(sg))) == 0; }
++
++//------------------------------------------------------------------------
++// Float <-> integer conversions with PTX rounding and saturation.
++
++// cvt.rni.sat.s32.f32: round to nearest even, saturate, NaN -> 0.
++inline S32 f32_to_s32_sat(F32 a)
++{
++    if (sycl::isnan(a)) return 0;
++    F32 r = sycl::rint(a);
++    if (r >= 2147483648.0f) return INT32_MAX;
++    if (r < -2147483648.0f) return INT32_MIN;
++    return (S32)r;
++}
++
++// cvt.rni.sat.u32.f32
++inline U32 f32_to_u32_sat(F32 a)
++{
++    if (sycl::isnan(a) || a <= 0.0f) return 0;
++    F32 r = sycl::rint(a);
++    if (r >= 4294967296.0f) return UINT32_MAX;
++    return (U32)r;
++}
++
++// cvt.rmi.sat.u32.f32: round toward minus infinity, saturate.
++inline U32 f32_to_u32_sat_rmi(F32 a)
++{
++    if (sycl::isnan(a) || a <= 0.0f) return 0;
++    F32 r = sycl::floor(a);
++    if (r >= 4294967296.0f) return UINT32_MAX;
++    return (U32)r;
++}
++
++// cvt.rni.s64.f32 (no saturation needed for the in-range inputs used by setup).
++inline S64 f32_to_s64(F32 a) { return (S64)sycl::rint(a); }
++
++// fma.rm.f32: fused multiply-add rounded toward minus infinity. Computed exactly in double, then rounded down.
++inline F32 fma_rm(F32 a, F32 b, F32 c)
++{
++    double exact = (double)a * (double)b + (double)c; // exact for a*b (48-bit product), rounded once
++    F32 r = (F32)exact;
++    if ((double)r > exact) r = sycl::nextafter(r, -INFINITY);
++    return r;
++}
++
++//------------------------------------------------------------------------
++// Packed 16-bit and byte helpers (PTX video instructions).
++
++inline S32 s16lo(S32 v) { return (S32)(int16_t)(U16)((U32)v & 0xffffu); }
++inline S32 s16hi(S32 v) { return (S32)(int16_t)(U16)((U32)v >> 16); }
++inline S32 u16lo(U32 v) { return (S32)(v & 0xffffu); }
++inline S32 u16hi(U32 v) { return (S32)(v >> 16); }
++
++// vadd.s32.s32.s32 with .h0/.h1 selectors.
++inline S32 add_s16lo_s16lo(S32 a, S32 b) { return s16lo(a) + s16lo(b); }
++inline S32 add_s16hi_s16lo(S32 a, S32 b) { return s16hi(a) + s16lo(b); }
++inline S32 add_s16lo_s16hi(S32 a, S32 b) { return s16lo(a) + s16hi(b); }
++inline S32 add_s16hi_s16hi(S32 a, S32 b) { return s16hi(a) + s16hi(b); }
++inline S32 sub_s16lo_s16lo(S32 a, S32 b) { return s16lo(a) - s16lo(b); }
++inline S32 sub_s16hi_s16lo(S32 a, S32 b) { return s16hi(a) - s16lo(b); }
++inline S32 sub_s16lo_s16hi(S32 a, S32 b) { return s16lo(a) - s16hi(b); }
++inline S32 sub_s16hi_s16hi(S32 a, S32 b) { return s16hi(a) - s16hi(b); }
++
++// vsub.s32.u32.u32 with .h0/.h1 selectors (zero-extended operands).
++inline S32 sub_u16lo_u16lo(U32 a, U32 b) { return u16lo(a) - u16lo(b); }
++inline S32 sub_u16hi_u16lo(U32 a, U32 b) { return u16hi(a) - u16lo(b); }
++inline S32 sub_u16lo_u16hi(U32 a, U32 b) { return u16lo(a) - u16hi(b); }
++inline S32 sub_u16hi_u16hi(U32 a, U32 b) { return u16hi(a) - u16hi(b); }
++
++// Three-operand forms. Argument order follows Util.inl.
++inline S32 max_max(S32 a, S32 b, S32 c) { return sycl::max(sycl::max(a, b), c); }
++inline S32 min_min(S32 a, S32 b, S32 c) { return sycl::min(sycl::min(a, b), c); }
++inline S32 max_add(S32 a, S32 b, S32 c) { return sycl::max(a, b) + c; }
++inline S32 min_add(S32 a, S32 b, S32 c) { return sycl::min(a, b) + c; }
++inline U32 add_add(U32 a, U32 b, U32 c) { return a + b + c; }          // (a + b) + c
++inline U32 sub_add(U32 a, U32 b, U32 c) { return (a - b) + c; }        // (a - b) + c
++inline U32 add_sub(U32 a, U32 b, U32 c) { return (a - c) + b; }        // Util.inl passes (a, c, b): (a - c) + b
++
++// vadd.u32.s32.s32.sat.min: min(max(a + b, 0), c) for the signed clamp uses in bin/coarse setup.
++inline S32 add_clamp_0_x(S32 a, S32 b, S32 c) { return sycl::min(sycl::max(a + b, 0), c); }
++
++// prmt.b32 with selector 0x5410: packs the low halves of a and b (a in bits 0-15, b in bits 16-31).
++inline U32 prmt_pack16(U32 a, U32 b) { return (a & 0xffffu) | (b << 16); }
++
++// slct.u32.s32 / slct.s32.s32 / slct.f32.s32: a if c >= 0, else b.
++inline U32 slct(U32 a, U32 b, S32 c) { return c >= 0 ? a : b; }
++inline S32 slct(S32 a, S32 b, S32 c) { return c >= 0 ? a : b; }
++inline F32 slct(F32 a, F32 b, S32 c) { return c >= 0 ? a : b; }
++
++// set.ge.u32.s32
++inline U32 isetge(S32 a, S32 b) { return a >= b ? 1u : 0u; }
++
++// vmad.u32.u32.u32 with byte selector of a: (a.bK * b) + c.
++inline U32 vmad_b0(U32 a, U32 b, U32 c) { return ((a & 0xffu) * b) + c; }
++inline U32 vmad_b1(U32 a, U32 b, U32 c) { return (((a >> 8) & 0xffu) * b) + c; }
++inline U32 vmad_b2(U32 a, U32 b, U32 c) { return (((a >> 16) & 0xffu) * b) + c; }
++inline U32 vmad_b3(U32 a, U32 b, U32 c) { return (((a >> 24) & 0xffu) * b) + c; }
++
++//------------------------------------------------------------------------
++// 64-bit word helpers (double-bit-pattern tricks in Util.inl become plain shifts).
++
++inline U32 getLo(U64 a) { return (U32)a; }
++inline U32 getHi(U64 a) { return (U32)(a >> 32); }
++inline U64 combineLoHi(U32 lo, U32 hi) { return ((U64)hi << 32) | lo; }
++
++inline void add_add_carry(U32& rlo, U32 alo, U32 blo, U32& rhi, U32 ahi, U32 bhi)
++{
++    U64 r = combineLoHi(alo, ahi) + combineLoHi(blo, bhi);
++    rlo = getLo(r);
++    rhi = getHi(r);
++}
++
++//------------------------------------------------------------------------
++// Shared-memory and parameter access.
++
++inline const CRImageParams& getImageParams(const CRParams& p, int idx)
++{
++    return (idx < CR_EMBED_IMAGE_PARAMS) ? p.imageParamsFirst[idx] : p.imageParamsExtra[idx - CR_EMBED_IMAGE_PARAMS];
++}
++
++template <class T> inline void swapT(T& a, T& b) { T t = a; a = b; b = t; }
++
++// idiv_fast: ((a + 0.5) / b) rounded toward minus infinity, as in Util.inl.
++inline U32 idiv_fast(U32 a, U32 b) { return f32_to_u32_sat_rmi(((F32)a + 0.5f) / (F32)b); }
++
++//------------------------------------------------------------------------
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cudaraster_sycl.h b/csrc/common/cudaraster/sycl/cudaraster_sycl.h
+new file mode 100644
+index 0000000..e96374f
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cudaraster_sycl.h
+@@ -0,0 +1,28 @@
++// SYCL (Intel XPU) CudaRaster driver: the host side of the stage kernels in cudaraster_sycl.sycl.
++// Mirrors cudaraster/impl/RasterImpl.cpp (drawTriangles / launchStages) with torch tensors as device buffers.
++
++#pragma once
++#include <torch/extension.h>
++#include <cstdint>
++#include <vector>
++
++namespace CR
++{
++
++struct CRSyclDrawArgs
++{
++    torch::Tensor pos;        // (V, 4) float32, contiguous, on the XPU.
++    torch::Tensor tri;        // (F, 3) int32, contiguous, on the XPU.
++    int width;                // Output width in pixels.
++    int height;               // Output height in pixels.
++    int numImages;            // Minibatch size.
++    bool instanceMode;        // True: every image draws all triangles. False: ranges below.
++    std::vector<int32_t> ranges;  // (numImages, 2) = (first triangle, count), range mode only.
++};
++
++// Rasterizes into a triangle-id buffer and depth buffer (int32, (numImages, height, width)), as the CUDA
++// rasterize op does before its shader pass. The outputs are fully written for every pixel of the viewport.
++// Returns the triangle-id tensor (value triangle index + 1, 0 = background).
++torch::Tensor crsycl_rasterize_ids(const CRSyclDrawArgs& args);
++
++} // namespace CR
+diff --git a/csrc/common/cudaraster/sycl/cudaraster_sycl.sycl b/csrc/common/cudaraster/sycl/cudaraster_sycl.sycl
+new file mode 100644
+index 0000000..72fcd43
+--- /dev/null
++++ b/csrc/common/cudaraster/sycl/cudaraster_sycl.sycl
+@@ -0,0 +1,393 @@
++// SYCL (Intel XPU) CudaRaster: stage kernels and the host driver.
++//
++// Structure follows cudaraster/impl: triangle setup -> bin -> coarse -> fine, one kernel per stage, with the
++// same work-counter scheme (persistent groups that steal bins, tiles and triangles) and the same overflow/retry
++// protocol. Subtriangle, bin-segment and tile-segment buffers are torch tensors allocated on the XPU.
++//
++// Launch geometry (CUDA block = (32, warps)) maps to a 1-D nd_range of 32 * warps work-items with a sub-group size
++// of 32; see cr_ctx.h.
++
++// Backend marker for the shared headers (the SYCL build flag does not reach .sycl sources).
++#ifndef NVDR_SYCL
++#define NVDR_SYCL 1
++#endif
++
++#include <sycl/sycl.hpp>
++#include <c10/xpu/XPUStream.h>
++#include <torch/extension.h>
++#include <cstring>
++#include <algorithm>
++
++#include "../impl/PrivateDefs.hpp"
++#include "cudaraster_sycl.h"
++#include "cr_ctx.h"
++#include "cr_stage_setup.h"
++#include "cr_stage_bin.h"
++#include "cr_stage_coarse.h"
++#include "cr_stage_fine.h"
++
++namespace CR
++{
++
++constexpr int SETUP_WARPS = CR_SETUP_WARPS;   // 2
++constexpr int BIN_WARPS = CR_BIN_WARPS;       // 16
++constexpr int COARSE_WARPS = CR_COARSE_WARPS; // 16
++constexpr int FINE_WARPS = CR_FINE_MAX_WARPS; // 20
++
++// Local memory is carved from one 64-bit-aligned buffer; this returns the U32 view of it.
++inline U32* carve(U32* base, size_t& pos, size_t words) { U32* p = base + pos; pos += words; return p; }
++
++inline CRCtx makeCtx(const sycl::nd_item<1>& it, int gridX, U32 warps)
++{
++    // sycl::sub_group and sycl::group have no default constructor, so build the context by aggregate init.
++    const U32 gid = (U32)it.get_group(0);
++    const U32 tid = (U32)it.get_local_id(0);
++    return CRCtx{it.get_sub_group(), it.get_group(), tid & 31u, tid >> 5, tid, warps, gid % (U32)gridX, gid / (U32)gridX};
++}
++
++// Local memory words needed by each stage (U32 words).
++constexpr size_t BIN_SLM_WORDS =
++    (BIN_WARPS + 16) + CR_MAXBINS_SQR * 3 + 2 * BIN_WARPS * (CR_MAXBINS_SQR + 1) + BIN_WARPS * 32 * 4 + 4;
++constexpr size_t COARSE_SLM_WORDS =
++    1 + COARSE_WARPS * 48 + CR_MAXBINS_SQR + 2 * CR_BIN_STREAMS_SIZE + CR_COARSE_QUEUE_SIZE + 3 +
++    2 * COARSE_WARPS * (CR_BIN_SQR + 1) + 2 * (CR_BIN_SQR + 1) + CR_BIN_SQR + 2;
++constexpr size_t FINE_SLM_WORDS =
++    2 * CR_COVER8X8_LUT_SIZE + 3 * FINE_WARPS * CR_TILE_SQR + 2 * FINE_WARPS * 64 * 2 + FINE_WARPS * 64 + FINE_WARPS * 80;
++
++//------------------------------------------------------------------------
++// Stage kernels.
++
++// Named kernel tags (required: the host compiler rejects unnamed lambdas as kernels here).
++struct CRSetupKernel {};
++struct CRBinKernel {};
++struct CRCoarseKernel {};
++struct CRFineKernel {};
++
++void launchSetup(sycl::queue& q, const CRParams& p, int gridX, int numImages)
++{
++    q.submit([&](sycl::handler& h) {
++        h.parallel_for<CRSetupKernel>(sycl::nd_range<1>(sycl::range<1>((size_t)gridX * numImages * 32 * SETUP_WARPS),
++                                         sycl::range<1>(32 * SETUP_WARPS)),
++                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
++                           CRCtx c = makeCtx(it, gridX, SETUP_WARPS);
++                           triangleSetupImpl(c, p, SETUP_WARPS);
++                       });
++    });
++}
++
++void launchBin(sycl::queue& q, const CRParams& p, int gridX, int numImages)
++{
++    q.submit([&](sycl::handler& h) {
++        sycl::local_accessor<U64, 1> slm(sycl::range<1>((BIN_SLM_WORDS + 1) / 2), h);
++        h.parallel_for<CRBinKernel>(sycl::nd_range<1>(sycl::range<1>((size_t)gridX * numImages * 32 * BIN_WARPS),
++                                         sycl::range<1>(32 * BIN_WARPS)),
++                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
++                           CRCtx c = makeCtx(it, gridX, BIN_WARPS);
++                           U32* base = (U32*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
++                           size_t pos = 0;
++                           BinSLM s;
++                           s.broadcast = carve(base, pos, BIN_WARPS + 16);
++                           s.outOfs = (S32*)carve(base, pos, CR_MAXBINS_SQR);
++                           s.outTotal = (S32*)carve(base, pos, CR_MAXBINS_SQR);
++                           s.overIndex = (S32*)carve(base, pos, CR_MAXBINS_SQR);
++                           s.outMask = carve(base, pos, BIN_WARPS * (CR_MAXBINS_SQR + 1));
++                           s.outCount = carve(base, pos, BIN_WARPS * (CR_MAXBINS_SQR + 1));
++                           s.triBuf = (S32*)carve(base, pos, BIN_WARPS * 32 * 4);
++                           s.batchPos = carve(base, pos, 1);
++                           s.bufCount = carve(base, pos, 1);
++                           s.overTotal = carve(base, pos, 1);
++                           s.allocBase = carve(base, pos, 1);
++                           binRasterImpl(c, p, s);
++                       });
++    });
++}
++
++void launchCoarse(sycl::queue& q, const CRParams& p, int gridX, int numImages)
++{
++    q.submit([&](sycl::handler& h) {
++        sycl::local_accessor<U64, 1> slm(sycl::range<1>((COARSE_SLM_WORDS + 1) / 2), h);
++        h.parallel_for<CRCoarseKernel>(sycl::nd_range<1>(sycl::range<1>((size_t)gridX * numImages * 32 * COARSE_WARPS),
++                                         sycl::range<1>(32 * COARSE_WARPS)),
++                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
++                           CRCtx c = makeCtx(it, gridX, COARSE_WARPS);
++                           U32* base = (U32*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
++                           size_t pos = 0;
++                           CoarseSLM s;
++                           s.workCounter = carve(base, pos, 1);
++                           s.scanTemp = carve(base, pos, COARSE_WARPS * 48);
++                           s.binOrder = carve(base, pos, CR_MAXBINS_SQR);
++                           s.binStreamCurrSeg = (S32*)carve(base, pos, CR_BIN_STREAMS_SIZE);
++                           s.binStreamFirstTri = carve(base, pos, CR_BIN_STREAMS_SIZE);
++                           s.triQueue = (S32*)carve(base, pos, CR_COARSE_QUEUE_SIZE);
++                           s.triQueueWritePos = (S32*)carve(base, pos, 1);
++                           s.binStreamSelectedOfs = carve(base, pos, 1);
++                           s.binStreamSelectedSize = carve(base, pos, 1);
++                           s.warpEmitMask = carve(base, pos, COARSE_WARPS * (CR_BIN_SQR + 1));
++                           s.warpEmitPrefixSum = carve(base, pos, COARSE_WARPS * (CR_BIN_SQR + 1));
++                           s.tileEmitPrefixSum = carve(base, pos, CR_BIN_SQR + 1);
++                           s.tileAllocPrefixSum = carve(base, pos, CR_BIN_SQR + 1);
++                           s.tileStreamCurrOfs = (S32*)carve(base, pos, CR_BIN_SQR);
++                           s.firstAllocSeg = carve(base, pos, 1);
++                           s.firstActiveIdx = carve(base, pos, 1);
++                           coarseRasterImpl(c, p, s);
++                       });
++    });
++}
++
++void launchFine(sycl::queue& q, const CRParams& p, int gridX, int numImages)
++{
++    q.submit([&](sycl::handler& h) {
++        sycl::local_accessor<U64, 1> slm(sycl::range<1>((FINE_SLM_WORDS + 1) / 2), h);
++        const size_t nthreads = 32 * FINE_WARPS;
++        h.parallel_for<CRFineKernel>(sycl::nd_range<1>(sycl::range<1>((size_t)gridX * numImages * nthreads), sycl::range<1>(nthreads)),
++                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
++                           CRCtx c = makeCtx(it, gridX, FINE_WARPS);
++                           U32* base = (U32*)slm.get_multi_ptr<sycl::access::decorated::no>().get();
++                           size_t pos = 0;
++                           FineSLM s;
++                           // The LUT is 64-bit entries; keep it 8-byte aligned at the start of the buffer.
++                           s.lut = (U64*)carve(base, pos, 2 * CR_COVER8X8_LUT_SIZE);
++                           s.tileColor = carve(base, pos, FINE_WARPS * CR_TILE_SQR);
++                           s.tileDepth = carve(base, pos, FINE_WARPS * CR_TILE_SQR);
++                           s.triDataIdx = carve(base, pos, FINE_WARPS * 64);
++                           s.triangleCov = (U64*)carve(base, pos, FINE_WARPS * 64 * 2);
++                           s.triangleFrag = carve(base, pos, FINE_WARPS * 64);
++                           s.temp = carve(base, pos, FINE_WARPS * 80);
++                           // The LUT is shared by the work-group: build it cooperatively, then synchronise.
++                           cover8x8_setupLUT(c.tid, (U32)nthreads, s.lut);
++                           sycl::group_barrier(c.grp);
++                           fineRasterWarp(c, p, s);
++                       });
++    });
++}
++
++//------------------------------------------------------------------------
++// Host driver (RasterImpl::drawTriangles / launchStages).
++
++namespace
++{
++
++struct DrawState
++{
++    sycl::queue* q;
++    int numSMs;
++    int numImages;
++    int bufW, bufH;          // Internal buffer size (multiples of the tile size).
++    int numTiles, widthTiles, heightTiles;
++};
++
++// Byte buffer on the XPU, stored as int32 words (raw pointers are used by the kernels). torch::empty uses the XPU
++// caching allocator; every byte that is read is written first.
++inline torch::Tensor devBuffer(int64_t bytes, const torch::Device& dev)
++{
++    return torch::empty({(bytes + 3) / 4}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
++}
++
++} // namespace
++
++// Draws one viewport tile into the shared buffers. Returns false when the subtriangle buffer cannot grow enough.
++static bool drawTile(const CRSyclDrawArgs& args, const torch::Device& dev, sycl::queue& q, int numSMs,
++                     int vpW, int vpH, int offX, int offY, int bufW, int bufH,
++                     torch::Tensor& colorBuf, torch::Tensor& depthBuf)
++{
++    const bool instanceMode = args.instanceMode;
++    const int numImages = args.numImages;
++    const int numTriangles = (int)args.tri.size(0);
++    // Instance mode: pos is (N, V, 4), so V is dim 1; range mode: pos is (V, 4).
++    const int numVertices = instanceMode ? (int)args.pos.size(1) : (int)args.pos.size(0);
++
++    const int maxSubtrisSlack = 4096;
++    const int maxBinSegsSlack = 256;
++    const int maxTileSegsSlack = 4096;
++
++    // Tile and bin indices are relative to the (tile-padded) viewport; the buffer offset is applied to the pointers.
++    const int vpWPad = (vpW + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    const int vpHPad = (vpH + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    const int widthTiles = vpWPad >> CR_TILE_LOG2;
++    const int heightTiles = vpHPad >> CR_TILE_LOG2;
++    const int numTiles = widthTiles * heightTiles;
++    const int widthBins = (widthTiles + CR_BIN_SIZE - 1) >> CR_BIN_LOG2;
++    const int heightBins = (heightTiles + CR_BIN_SIZE - 1) >> CR_BIN_LOG2;
++    const int numBins = widthBins * heightBins;
++
++    // Per-image parameters and worst-case buffer sizes.
++    std::vector<CRImageParams> imageParams(numImages);
++    int maxSubtris = 1, maxBinSegs = 1, maxTileSegs = 1;
++    int totalCount = 0;
++    for (int i = 0; i < numImages; i++)
++    {
++        CRImageParams& ip = imageParams[i];
++        const int roundSize = BIN_WARPS * 32;
++        const int minBatches = CR_BIN_STREAMS_SIZE * 2;
++        const int maxRounds = 32;
++        ip.triOffset = instanceMode ? 0 : args.ranges[i * 2 + 0];
++        ip.triCount = instanceMode ? numTriangles : args.ranges[i * 2 + 1];
++        ip.binBatchSize = std::min(std::max(ip.triCount / (roundSize * minBatches), 1), maxRounds) * roundSize;
++        maxSubtris = std::max(maxSubtris, std::min(ip.triCount + maxSubtrisSlack, CR_MAXSUBTRIS_SIZE));
++        maxBinSegs = std::max(maxBinSegs, std::max(numBins * CR_BIN_STREAMS_SIZE, (ip.triCount - 1) / CR_BIN_SEG_SIZE + 1) + maxBinSegsSlack);
++        maxTileSegs = std::max(maxTileSegs, std::max(numTiles, (ip.triCount - 1) / CR_TILE_SEG_SIZE + 1) + maxTileSegsSlack);
++        totalCount += ip.triCount;
++    }
++
++    // Fixed-size buffers.
++    torch::Tensor atomicsDev = devBuffer((int64_t)numImages * sizeof(CRAtomics), dev);
++    torch::Tensor binFirstSeg = devBuffer((int64_t)numImages * CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * 4, dev);
++    torch::Tensor binTotal = devBuffer((int64_t)numImages * CR_MAXBINS_SQR * CR_BIN_STREAMS_SIZE * 4, dev);
++    torch::Tensor activeTiles = devBuffer((int64_t)numImages * CR_MAXTILES_SQR * 4, dev);
++    torch::Tensor tileFirstSeg = devBuffer((int64_t)numImages * CR_MAXTILES_SQR * 4, dev);
++
++    // Results are written by the setup/bin/coarse stages in a fixed order; retry with larger buffers on overflow.
++    std::vector<CRAtomics> atomicsHost(numImages);
++    CRImageParams* ipHost = imageParams.data();
++
++    // Per-image parameters beyond the embedded block live in a device buffer (imageParamsExtra), as in RasterImpl.
++    const int numExtra = std::max(0, numImages - CR_EMBED_IMAGE_PARAMS);
++    torch::Tensor imageParamsExtraDev = devBuffer((int64_t)numExtra * sizeof(CRImageParams), dev);
++    if (numExtra > 0)
++        q.memcpy(imageParamsExtraDev.data_ptr(), ipHost + CR_EMBED_IMAGE_PARAMS, (size_t)numExtra * sizeof(CRImageParams)).wait();
++
++    for (;;)
++    {
++        torch::Tensor triSubtris = devBuffer((int64_t)numImages * maxSubtris, dev);
++        torch::Tensor triHeader = devBuffer((int64_t)numImages * maxSubtris * sizeof(CRTriangleHeader), dev);
++        torch::Tensor triData = devBuffer((int64_t)numImages * maxSubtris * sizeof(CRTriangleData), dev);
++        torch::Tensor binSegData = devBuffer((int64_t)numImages * maxBinSegs * CR_BIN_SEG_SIZE * 4, dev);
++        torch::Tensor binSegNext = devBuffer((int64_t)numImages * maxBinSegs * 4, dev);
++        torch::Tensor binSegCount = devBuffer((int64_t)numImages * maxBinSegs * 4, dev);
++        torch::Tensor tileSegData = devBuffer((int64_t)numImages * maxTileSegs * CR_TILE_SEG_SIZE * 4, dev);
++        torch::Tensor tileSegNext = devBuffer((int64_t)numImages * maxTileSegs * 4, dev);
++        torch::Tensor tileSegCount = devBuffer((int64_t)numImages * maxTileSegs * 4, dev);
++
++        // Initialise atomics: zero, with numSubtris = triangle count of each image.
++        std::memset(atomicsHost.data(), 0, numImages * sizeof(CRAtomics));
++        for (int i = 0; i < numImages; i++)
++            atomicsHost[i].numSubtris = imageParams[i].triCount;
++        q.memcpy(atomicsDev.data_ptr(), atomicsHost.data(), numImages * sizeof(CRAtomics)).wait();
++
++        CRParams p;
++        std::memset(&p, 0, sizeof(p));
++        p.atomics = (CRAtomics*)atomicsDev.data_ptr();
++        p.numImages = numImages;
++        p.totalCount = 0;
++        p.instanceMode = instanceMode ? 1 : 0;
++        p.numVertices = numVertices;
++        p.numTriangles = numTriangles;
++        p.vertexBuffer = args.pos.data_ptr();
++        p.indexBuffer = args.tri.data_ptr();
++        p.widthPixels = vpWPad;
++        p.heightPixels = vpHPad;
++        p.widthPixelsVp = vpW;
++        p.heightPixelsVp = vpH;
++        p.widthBins = widthBins;
++        p.heightBins = heightBins;
++        p.numBins = numBins;
++        const int bufVpW = args.width;
++        const int bufVpH = args.height;
++        p.xs = (float)bufVpW / (float)vpW;
++        p.ys = (float)bufVpH / (float)vpH;
++        p.xo = (float)(bufVpW - vpW - 2 * offX) / (float)vpW;
++        p.yo = (float)(bufVpH - vpH - 2 * offY) / (float)vpH;
++        p.widthTiles = widthTiles;
++        p.heightTiles = heightTiles;
++        p.numTiles = numTiles;
++        p.renderModeFlags = 0;      // No backface culling, no depth peeling.
++        p.deferredClear = 1;        // Tiles are cleared as they are rasterized (torch wrapper always clears).
++        p.clearColor = 0u;
++        p.clearDepth = CR_DEPTH_MAX;
++        p.maxSubtris = maxSubtris;
++        p.maxBinSegs = maxBinSegs;
++        p.maxTileSegs = maxTileSegs;
++        p.triSubtris = triSubtris.data_ptr();
++        p.triHeader = triHeader.data_ptr();
++        p.triData = triData.data_ptr();
++        p.binSegData = binSegData.data_ptr();
++        p.binSegNext = binSegNext.data_ptr();
++        p.binSegCount = binSegCount.data_ptr();
++        p.binFirstSeg = binFirstSeg.data_ptr();
++        p.binTotal = binTotal.data_ptr();
++        p.tileSegData = tileSegData.data_ptr();
++        p.tileSegNext = tileSegNext.data_ptr();
++        p.tileSegCount = tileSegCount.data_ptr();
++        p.activeTiles = activeTiles.data_ptr();
++        p.tileFirstSeg = tileFirstSeg.data_ptr();
++        const size_t byteOffset = ((size_t)offX + (size_t)offY * (size_t)bufW);
++        // Color/depth pointers are offset to the tile origin; the fine stage adds the per-image base itself.
++        p.colorBuffer = (uint32_t*)colorBuf.data_ptr<int32_t>() + byteOffset;
++        p.depthBuffer = (uint32_t*)depthBuf.data_ptr<int32_t>() + byteOffset;
++        p.peelBuffer = nullptr;
++        p.strideX = bufW;   // Full buffer stride; per-image base offset is strideX * strideY * image.
++        p.strideY = bufH;
++        std::memcpy(&p.imageParamsFirst, ipHost, std::min(numImages, CR_EMBED_IMAGE_PARAMS) * sizeof(CRImageParams));
++        p.imageParamsExtra = numExtra > 0 ? (const CRImageParams*)imageParamsExtraDev.data_ptr() : nullptr;
++
++        // Setup, bin, coarse, then fine.
++        int setupBlocks = instanceMode ? (numTriangles - 1) / (32 * SETUP_WARPS) + 1
++                                       : (totalCount - 1) / (32 * SETUP_WARPS) + 1;
++        launchSetup(q, p, setupBlocks, instanceMode ? numImages : 1);
++        launchBin(q, p, CR_BIN_STREAMS_SIZE, numImages);
++        const int coarseGroups = std::max(1, numSMs * 2);
++        launchCoarse(q, p, coarseGroups, numImages);
++        q.memcpy(atomicsHost.data(), atomicsDev.data_ptr(), numImages * sizeof(CRAtomics)).wait();
++
++        // Fine stage is always launched.
++        const int fineGroups = std::max(1, numSMs * 2);
++        launchFine(q, p, fineGroups, numImages);
++        q.wait();
++
++        // Success? (Atomics after the coarse stage are now available.)
++        bool failed = false;
++        for (int i = 0; i < numImages; i++)
++        {
++            const CRAtomics& a = atomicsHost[i];
++            failed = failed || (a.numSubtris > maxSubtris) || (a.numBinSegs > maxBinSegs) || (a.numTileSegs > maxTileSegs);
++        }
++        if (!failed)
++            return true;
++
++        // Enlarge buffers and try again, unless already at the maximum.
++        if (maxSubtris == CR_MAXSUBTRIS_SIZE)
++            return false;
++        for (int i = 0; i < numImages; i++)
++        {
++            const CRAtomics& a = atomicsHost[i];
++            maxSubtris = std::max(maxSubtris, std::min(a.numSubtris + maxSubtrisSlack, CR_MAXSUBTRIS_SIZE));
++            maxBinSegs = std::max(maxBinSegs, a.numBinSegs + maxBinSegsSlack);
++            maxTileSegs = std::max(maxTileSegs, a.numTileSegs + maxTileSegsSlack);
++        }
++    }
++}
++
++torch::Tensor crsycl_rasterize_ids(const CRSyclDrawArgs& args)
++{
++    const torch::Device dev = args.pos.device();
++    TORCH_CHECK(dev.type() == c10::DeviceType::XPU, "SYCL rasterizer requires XPU tensors");
++    c10::xpu::XPUStream stream = c10::xpu::getCurrentXPUStream();
++    sycl::queue& q = stream.queue();
++    const int numSMs = (int)q.get_device().get_info<sycl::info::device::max_compute_units>();
++
++    const int bufW = (args.width + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    const int bufH = (args.height + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    torch::Tensor colorBuf = torch::empty({args.numImages, bufH, bufW}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
++    torch::Tensor depthBuf = torch::empty({args.numImages, bufH, bufW}, torch::TensorOptions().dtype(torch::kInt32).device(dev));
++
++    // Viewport tiling, as in the CUDA op.
++    const int tileCountX = (args.width + CR_MAXVIEWPORT_SIZE - 1) / CR_MAXVIEWPORT_SIZE;
++    const int tileCountY = (args.height + CR_MAXVIEWPORT_SIZE - 1) / CR_MAXVIEWPORT_SIZE;
++    const int tileSizeX = ((args.width + tileCountX - 1) / tileCountX + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    const int tileSizeY = ((args.height + tileCountY - 1) / tileCountY + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    for (int tileY = 0; tileY < tileCountY; tileY++)
++        for (int tileX = 0; tileX < tileCountX; tileX++)
++        {
++            const int offsetX = tileX * tileSizeX;
++            const int offsetY = tileY * tileSizeY;
++            const int sizeX = std::min(args.width - offsetX, tileSizeX);
++            const int sizeY = std::min(args.height - offsetY, tileSizeY);
++            TORCH_CHECK(drawTile(args, dev, q, numSMs, sizeX, sizeY, offsetX, offsetY, bufW, bufH, colorBuf, depthBuf),
++                        "subtriangle count overflow");
++        }
++    return colorBuf;
++}
++
++//------------------------------------------------------------------------
++
++} // namespace CR
+diff --git a/csrc/common/framework.h b/csrc/common/framework.h
+index 8407860..e402382 100644
+--- a/csrc/common/framework.h
++++ b/csrc/common/framework.h
+@@ -16,13 +16,20 @@
+ #ifdef NVDR_TORCH
+ #ifndef __CUDACC__
+ #include <torch/extension.h>
++#ifdef NVDR_SYCL
++#include <c10/core/DeviceGuard.h>
++#include <c10/xpu/XPUStream.h>
++#else
+ #include <ATen/cuda/CUDAContext.h>
+ #include <ATen/cuda/CUDAUtils.h>
+ #include <c10/cuda/CUDAGuard.h>
++#endif
+ #include <pybind11/numpy.h>
+ #endif
+ #define NVDR_CHECK(COND, ERR) do { TORCH_CHECK(COND, ERR) } while(0)
++#ifndef NVDR_SYCL
+ #define NVDR_CHECK_CUDA_ERROR(CUDA_CALL) do { cudaError_t err = CUDA_CALL; TORCH_CHECK(!err, "Cuda error: ", cudaGetLastError(), "[", #CUDA_CALL, ";]"); } while(0)
+ #endif
++#endif
+ 
+ //------------------------------------------------------------------------
+diff --git a/csrc/common/interpolate.h b/csrc/common/interpolate.h
+index d35d838..7eaf4e1 100644
+--- a/csrc/common/interpolate.h
++++ b/csrc/common/interpolate.h
+@@ -46,4 +46,9 @@ struct InterpolateKernelParams
+     int             diffAttrs[IP_MAX_DIFF_ATTRS];   // List of attributes to differentiate.
+ };
+ 
++#ifdef NVDR_SYCL
++// SYCL forward launch (interpolate.sycl). Uses torch's current XPU queue.
++void interpolate_fwd_sycl(const InterpolateKernelParams& p, bool enable_da);
++#endif
++
+ //------------------------------------------------------------------------
+diff --git a/csrc/common/interpolate.sycl b/csrc/common/interpolate.sycl
+new file mode 100644
+index 0000000..4895b6d
+--- /dev/null
++++ b/csrc/common/interpolate.sycl
+@@ -0,0 +1,122 @@
++// SYCL (Intel XPU) port of interpolate.cu, forward pass only.
++//
++// One work-item per output pixel, flat over (depth, height, width) with the same pixel index as the CUDA
++// kernel (pidx = px + width * (py + height * pz)). Differences from interpolate.cu, all deliberate:
++//  * Pixels without a valid triangle always get zeros. CUDA only zeroes the whole sub-group when none of its
++//    pixels is covered; a covered neighbour lets uncovered pixels evaluate 0 * attr, which differs only if
++//    attr contains NaN/Inf. The sub-group size is therefore not observable in the output.
++//  * Out-of-range vertex indices write zeros instead of leaving the output uninitialised.
++
++// Backend marker for the shared headers (the SYCL build flag does not reach .sycl sources).
++#ifndef NVDR_SYCL
++#define NVDR_SYCL 1
++#endif
++
++#include <sycl/sycl.hpp>
++#include <c10/xpu/XPUStream.h>
++#include "interpolate.h"
++#include "sycl_common.h"
++
++namespace {
++
++template <bool ENABLE_DA>
++struct InterpolateFwdFunctor
++{
++    InterpolateKernelParams p;
++
++    void operator()(sycl::id<1> id) const
++    {
++        const int pidx = (int)id[0];
++        const int pz = pidx / (p.width * p.height);
++
++        float* out = p.out + (size_t)pidx * p.numAttr;
++        float* outDA = ENABLE_DA ? p.outDA + (size_t)pidx * p.numDiffAttr * 2 : nullptr;
++
++        // Rasterizer output: (u, v, z/w, triangle_id + 1).
++        const float* r = p.rast + (size_t)pidx * 4;
++        const int triIdx = float_to_triidx(r[3]) - 1;
++        const bool triValid = (triIdx >= 0 && triIdx < p.numTriangles);
++
++        int vi0 = 0, vi1 = 0, vi2 = 0;
++        if (triValid)
++        {
++            vi0 = p.tri[triIdx * 3 + 0];
++            vi1 = p.tri[triIdx * 3 + 1];
++            vi2 = p.tri[triIdx * 3 + 2];
++        }
++        if (!triValid || vi0 < 0 || vi0 >= p.numVertices || vi1 < 0 || vi1 >= p.numVertices || vi2 < 0 || vi2 >= p.numVertices)
++        {
++            for (int i = 0; i < p.numAttr; i++)
++                out[i] = 0.f;
++            if (ENABLE_DA)
++                for (int i = 0; i < 2 * p.numDiffAttr; i++)
++                    outDA[i] = 0.f;
++            return;
++        }
++
++        // In instance mode, adjust vertex indices by minibatch index unless broadcasting.
++        if (p.instance_mode && !p.attrBC)
++        {
++            vi0 += pz * p.numVertices;
++            vi1 += pz * p.numVertices;
++            vi2 += pz * p.numVertices;
++        }
++
++        const float* a0 = p.attr + (size_t)vi0 * p.numAttr;
++        const float* a1 = p.attr + (size_t)vi1 * p.numAttr;
++        const float* a2 = p.attr + (size_t)vi2 * p.numAttr;
++
++        const float b0 = r[0];
++        const float b1 = r[1];
++        const float b2 = 1.f - r[0] - r[1];
++
++        for (int i = 0; i < p.numAttr; i++)
++            out[i] = b0 * a0[i] + b1 * a1[i] + b2 * a2[i];
++
++        if (!ENABLE_DA)
++            return;
++
++        // Bary pixel differentials (du/dx, du/dy, dv/dx, dv/dy).
++        const float* db = p.rastDB + (size_t)pidx * 4;
++        const float dudx = db[0];
++        const float dudy = db[1];
++        const float dvdx = db[2];
++        const float dvdy = db[3];
++
++        for (int i = 0; i < p.numDiffAttr; i++)
++        {
++            int j = p.diff_attrs_all ? i : p.diffAttrs[i];
++            if (j < 0)
++                j += p.numAttr; // Python-style negative indices.
++
++            float dsdx = 0.f;
++            float dsdy = 0.f;
++            if (j >= 0 && j < p.numAttr)
++            {
++                const float dsdu = a0[j] - a2[j];
++                const float dsdv = a1[j] - a2[j];
++                dsdx = dudx * dsdu + dvdx * dsdv;
++                dsdy = dudy * dsdu + dvdy * dsdv;
++            }
++            outDA[2 * i + 0] = dsdx;
++            outDA[2 * i + 1] = dsdy;
++        }
++    }
++};
++
++} // namespace
++
++void interpolate_fwd_sycl(const InterpolateKernelParams& p, bool enable_da)
++{
++    const size_t n = (size_t)p.depth * (size_t)p.height * (size_t)p.width;
++    if (n == 0)
++        return;
++
++    // torch's current XPU queue, so the kernel is ordered with the surrounding torch ops.
++    c10::xpu::XPUStream stream = c10::xpu::getCurrentXPUStream();
++    sycl::queue& q = stream.queue();
++    if (enable_da)
++        q.parallel_for(sycl::range<1>(n), InterpolateFwdFunctor<true>{p});
++    else
++        q.parallel_for(sycl::range<1>(n), InterpolateFwdFunctor<false>{p});
++}
+diff --git a/csrc/common/rasterize.h b/csrc/common/rasterize.h
+index cb3104f..656e828 100644
+--- a/csrc/common/rasterize.h
++++ b/csrc/common/rasterize.h
+@@ -37,6 +37,11 @@ struct RasterizeCudaFwdShaderParams
+     float           xs, xo, ys, yo; // Pixel position to clip-space x, y transform.
+ };
+ 
++#ifdef NVDR_SYCL
++// SYCL forward shader launch (rasterize.sycl).
++void rasterize_fwd_shader_sycl(const RasterizeCudaFwdShaderParams& p);
++#endif
++
+ //------------------------------------------------------------------------
+ // Gradient CUDA kernel params.
+ 
+diff --git a/csrc/common/rasterize.sycl b/csrc/common/rasterize.sycl
+new file mode 100644
+index 0000000..5b01acf
+--- /dev/null
++++ b/csrc/common/rasterize.sycl
+@@ -0,0 +1,143 @@
++// SYCL (Intel XPU) port of RasterizeCudaFwdShaderKernel (rasterize.cu).
++//
++// Given the triangle-id buffer produced by the rasterizer, computes the perspective-correct barycentrics, the
++// clipped z/w, and the barycentric pixel differentials for every output pixel. Operation order follows the CUDA
++// kernel, so the float results match it (up to FMA contraction, which both compilers control separately).
++
++// Backend marker for the shared headers (the SYCL build flag does not reach .sycl sources).
++#ifndef NVDR_SYCL
++#define NVDR_SYCL 1
++#endif
++
++#include <sycl/sycl.hpp>
++#include <c10/xpu/XPUStream.h>
++#include "rasterize.h"
++#include "sycl_common.h"
++
++namespace {
++
++// __saturatef: clamp to [0, 1], NaN -> 0.
++inline float saturate_f(float x)
++{
++    if (!(x > 0.f))
++        return 0.f;
++    if (x >= 1.f)
++        return 1.f;
++    return x;
++}
++
++struct RasterizeFwdShaderFunctor
++{
++    RasterizeCudaFwdShaderParams p;
++
++    void operator()(sycl::id<1> id) const
++    {
++        const int pidx_out = (int)id[0];
++        const int pz = pidx_out / (p.width_out * p.height_out);
++        const int rem = pidx_out - pz * p.width_out * p.height_out;
++        const int py = rem / p.width_out;
++        const int px = rem - py * p.width_out;
++        const int pidx_in = px + p.width_in * (py + p.height_in * pz);
++
++        float* out = p.out + (size_t)pidx_out * 4;
++        float* out_db = p.out_db + (size_t)pidx_out * 4;
++
++        const int triIdx = p.in_idx[pidx_in] - 1;
++        if (triIdx < 0 || triIdx >= p.numTriangles)
++        {
++            // No or corrupt triangle: clear both outputs.
++            for (int c = 0; c < 4; c++)
++                out[c] = out_db[c] = 0.f;
++            return;
++        }
++
++        int vi0 = p.tri[triIdx * 3 + 0];
++        int vi1 = p.tri[triIdx * 3 + 1];
++        int vi2 = p.tri[triIdx * 3 + 2];
++        if (vi0 < 0 || vi0 >= p.numVertices || vi1 < 0 || vi1 >= p.numVertices || vi2 < 0 || vi2 >= p.numVertices)
++        {
++            // Corrupt vertex indices. The CUDA kernel returns here and leaves its output uninitialised; zeroing is
++            // the same contract for valid inputs and avoids exposing garbage.
++            for (int c = 0; c < 4; c++)
++                out[c] = out_db[c] = 0.f;
++            return;
++        }
++
++        if (p.instance_mode)
++        {
++            vi0 += pz * p.numVertices;
++            vi1 += pz * p.numVertices;
++            vi2 += pz * p.numVertices;
++        }
++
++        const float* P0 = p.pos + (size_t)vi0 * 4;
++        const float* P1 = p.pos + (size_t)vi1 * 4;
++        const float* P2 = p.pos + (size_t)vi2 * 4;
++
++        // Edge functions at the pixel centre.
++        const float fx = p.xs * (float)px + p.xo;
++        const float fy = p.ys * (float)py + p.yo;
++        const float p0x = P0[0] - fx * P0[3];
++        const float p0y = P0[1] - fy * P0[3];
++        const float p1x = P1[0] - fx * P1[3];
++        const float p1y = P1[1] - fy * P1[3];
++        const float p2x = P2[0] - fx * P2[3];
++        const float p2y = P2[1] - fy * P2[3];
++
++        const float a0 = p1x * p2y - p1y * p2x;
++        const float a1 = p2x * p0y - p2y * p0x;
++        const float a2 = p0x * p1y - p0y * p1x;
++
++        // Perspective-correct, normalised barycentrics.
++        const float iw = 1.f / (a0 + a1 + a2);
++        float b0 = a0 * iw;
++        float b1 = a1 * iw;
++
++        // z/w for the depth output.
++        const float z = P0[2] * a0 + P1[2] * a1 + P2[2] * a2;
++        const float w = P0[3] * a0 + P1[3] * a1 + P2[3] * a2;
++        float zw = z / w;
++
++        // Clamp to avoid NaNs.
++        b0 = saturate_f(b0);
++        b1 = saturate_f(b1);
++        const float bs = 1.f / sycl::fmax(b0 + b1, 1.f);
++        b0 *= bs;
++        b1 *= bs;
++        zw = sycl::fmax(sycl::fmin(zw, 1.f), -1.f);
++
++        out[0] = b0;
++        out[1] = b1;
++        out[2] = zw;
++        out[3] = triidx_to_float(triIdx + 1);
++
++        // Barycentric pixel differentials.
++        const float dfxdx = p.xs * iw;
++        const float dfydy = p.ys * iw;
++        const float da0dx = P2[1] * P1[3] - P1[1] * P2[3];
++        const float da0dy = P1[0] * P2[3] - P2[0] * P1[3];
++        const float da1dx = P0[1] * P2[3] - P2[1] * P0[3];
++        const float da1dy = P2[0] * P0[3] - P0[0] * P2[3];
++        const float da2dx = P1[1] * P0[3] - P0[1] * P1[3];
++        const float da2dy = P0[0] * P1[3] - P1[0] * P0[3];
++        const float datdx = da0dx + da1dx + da2dx;
++        const float datdy = da0dy + da1dy + da2dy;
++
++        out_db[0] = dfxdx * (b0 * datdx - da0dx);  // dudx
++        out_db[1] = dfydy * (b0 * datdy - da0dy);  // dudy
++        out_db[2] = dfxdx * (b1 * datdx - da1dx);  // dvdx
++        out_db[3] = dfydy * (b1 * datdy - da1dy);  // dvdy
++    }
++};
++
++} // namespace
++
++void rasterize_fwd_shader_sycl(const RasterizeCudaFwdShaderParams& p)
++{
++    const size_t n = (size_t)p.depth * (size_t)p.height_out * (size_t)p.width_out;
++    if (n == 0)
++        return;
++    c10::xpu::XPUStream stream = c10::xpu::getCurrentXPUStream();
++    sycl::queue& q = stream.queue();
++    q.parallel_for(sycl::range<1>(n), RasterizeFwdShaderFunctor{p});
++}
+diff --git a/csrc/common/sycl_common.h b/csrc/common/sycl_common.h
+new file mode 100644
+index 0000000..7c9d54b
+--- /dev/null
++++ b/csrc/common/sycl_common.h
+@@ -0,0 +1,21 @@
++// SYCL (Intel XPU) port: backend-neutral device helpers. Mirrors the CUDA helpers in common.h that the
++// ported kernels need, with identical bit-level semantics. Licensed like the rest of this repository (LICENSE.txt).
++
++#pragma once
++#include <sycl/sycl.hpp>
++
++// Triangle ids are stored as floats in the rasterizer output. Ids above 2^24 are encoded by bit offset,
++// exactly as common.h does for CUDA.
++inline int float_to_triidx(float x)
++{
++    if (x <= 16777216.f)
++        return (int)x;
++    return sycl::bit_cast<int>(x) - 0x4a800000;
++}
++
++inline float triidx_to_float(int x)
++{
++    if (x <= 0x01000000)
++        return (float)x;
++    return sycl::bit_cast<float>(0x4a800000 + x);
++}
+diff --git a/csrc/common/texture.h b/csrc/common/texture.h
+index 2120e89..6d29025 100644
+--- a/csrc/common/texture.h
++++ b/csrc/common/texture.h
+@@ -64,6 +64,11 @@ struct TextureKernelParams
+     int             mipLevelOut;                    // Mip level being calculated in builder kernel.
+ };
+ 
++#ifdef NVDR_SYCL
++// SYCL forward launch (texture.sycl): nearest/linear, no mipmaps, no cube maps.
++void texture_fwd_sycl(const TextureKernelParams& p);
++#endif
++
+ //------------------------------------------------------------------------
+ // C++ helper function prototypes.
+ 
+diff --git a/csrc/common/texture.sycl b/csrc/common/texture.sycl
+new file mode 100644
+index 0000000..1686162
+--- /dev/null
++++ b/csrc/common/texture.sycl
+@@ -0,0 +1,176 @@
++// SYCL (Intel XPU) port of the non-mipmapped, non-cube-map forward pass of texture_kernel.cu.
++//
++// Supported: filter modes NEAREST and LINEAR; boundary modes WRAP, CLAMP and ZERO; 2D textures (a minibatch of
++// one or N textures). Not ported yet: mip levels (LINEAR_MIPMAP_*), cube maps (boundary CUBE), gradients.
++//
++// The index and weight math follows texture_kernel.cu operation-for-operation (same float expressions, same
++// clamping and wrapping), so results agree with the CUDA kernels to float rounding. __float2int_rd is emulated
++// by float_to_int_rd, which matches its saturating semantics (NaN -> 0).
++
++// Backend marker for the shared headers (the SYCL build flag does not reach .sycl sources).
++#ifndef NVDR_SYCL
++#define NVDR_SYCL 1
++#endif
++
++#include <sycl/sycl.hpp>
++#include <c10/xpu/XPUStream.h>
++#include <climits>
++#include "texture.h"
++#include "sycl_common.h"
++
++namespace {
++
++// Round-down float to int with CUDA's __float2int_rd semantics: NaN -> 0, out-of-range saturates.
++inline int float_to_int_rd(float x)
++{
++    if (sycl::isnan(x))
++        return 0;
++    float f = sycl::floor(x);
++    if (f >= 2147483648.f)
++        return INT_MAX;
++    if (f < -2147483648.f)
++        return INT_MIN;
++    return (int)f;
++}
++
++inline float lerp_f(float a, float b, float c)
++{
++    return a + c * (b - a);
++}
++
++// Nearest texel. Returns the texel index (in units of texels, not floats), or -1 for zero boundary misses.
++inline int index_texture_nearest(const TextureKernelParams& p, float u, float v, int tz)
++{
++    const int w = p.texWidth;
++    const int h = p.texHeight;
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_WRAP)
++    {
++        u = u - (float)float_to_int_rd(u);
++        v = v - (float)float_to_int_rd(v);
++    }
++    u = u * (float)w;
++    v = v * (float)h;
++
++    int iu = float_to_int_rd(u);
++    int iv = float_to_int_rd(v);
++
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_ZERO)
++    {
++        if (iu < 0 || iu >= w || iv < 0 || iv >= h)
++            return -1;
++    }
++    iu = sycl::min(sycl::max(iu, 0), w - 1);
++    iv = sycl::min(sycl::max(iv, 0), h - 1);
++    return iu + w * (iv + tz * h);
++}
++
++// Bilinear footprint on the base level. tc holds the four texel indices (-1 = outside, zero boundary) in the
++// order (x0y0, x1y0, x0y1, x1y1); fu/fv are the fractional weights.
++inline void index_texture_linear(const TextureKernelParams& p, float u, float v, int tz, int tc[4], float& fu, float& fv)
++{
++    const int w = p.texWidth;
++    const int h = p.texHeight;
++    bool clampU = false;
++    bool clampV = false;
++
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_WRAP)
++    {
++        u = u - (float)float_to_int_rd(u);
++        v = v - (float)float_to_int_rd(v);
++    }
++    u = u * (float)w - 0.5f;
++    v = v * (float)h - 0.5f;
++
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_CLAMP)
++    {
++        u = sycl::fmin(sycl::fmax(u, 0.f), w - 1.f);
++        v = sycl::fmin(sycl::fmax(v, 0.f), h - 1.f);
++        clampU = (u == 0.f || u == w - 1.f);
++        clampV = (v == 0.f || v == h - 1.f);
++    }
++
++    int iu0 = float_to_int_rd(u);
++    int iv0 = float_to_int_rd(v);
++    int iu1 = iu0 + (clampU ? 0 : 1);
++    int iv1 = iv0 + (clampV ? 0 : 1);
++    fu = u - (float)iu0;
++    fv = v - (float)iv0;
++
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_WRAP)
++    {
++        if (iu0 < 0) iu0 += w;
++        if (iv0 < 0) iv0 += h;
++        if (iu1 >= w) iu1 -= w;
++        if (iv1 >= h) iv1 -= h;
++    }
++
++    const int iu0z = iu0 + tz * w * h;
++    const int iu1z = iu1 + tz * w * h;
++    tc[0] = iu0z + w * iv0;
++    tc[1] = iu1z + w * iv0;
++    tc[2] = iu0z + w * iv1;
++    tc[3] = iu1z + w * iv1;
++
++    if (p.boundaryMode == TEX_BOUNDARY_MODE_ZERO)
++    {
++        const bool iu0_out = (iu0 < 0 || iu0 >= w);
++        const bool iu1_out = (iu1 < 0 || iu1 >= w);
++        const bool iv0_out = (iv0 < 0 || iv0 >= h);
++        const bool iv1_out = (iv1 < 0 || iv1 >= h);
++        if (iu0_out || iv0_out) tc[0] = -1;
++        if (iu1_out || iv0_out) tc[1] = -1;
++        if (iu0_out || iv1_out) tc[2] = -1;
++        if (iu1_out || iv1_out) tc[3] = -1;
++    }
++}
++
++struct TextureFwdFunctor
++{
++    TextureKernelParams p;
++
++    void operator()(sycl::id<1> id) const
++    {
++        const int pidx = (int)id[0];
++        const int pz = pidx / (p.imgWidth * p.imgHeight);
++        const int tz = (p.texDepth == 1) ? 0 : pz;
++        const int C = p.channels;
++        const float* pIn = p.tex[0];
++        float* pOut = p.out + (size_t)pidx * C;
++
++        const float u = p.uv[2 * (size_t)pidx + 0];
++        const float v = p.uv[2 * (size_t)pidx + 1];
++
++        if (p.filterMode == TEX_MODE_NEAREST)
++        {
++            const int tc = index_texture_nearest(p, u, v, tz);
++            for (int c = 0; c < C; c++)
++                pOut[c] = (tc >= 0) ? pIn[(size_t)tc * C + c] : 0.f;
++            return;
++        }
++
++        // TEX_MODE_LINEAR.
++        int tc[4];
++        float fu, fv;
++        index_texture_linear(p, u, v, tz, tc, fu, fv);
++        for (int c = 0; c < C; c++)
++        {
++            float a[4];
++            for (int k = 0; k < 4; k++)
++                a[k] = (tc[k] >= 0) ? pIn[(size_t)tc[k] * C + c] : 0.f;
++            // bilerp(a00, a10, a01, a11, uv) == lerp(lerp(a00, a10, u), lerp(a01, a11, u), v), as in texture_kernel.cu.
++            pOut[c] = lerp_f(lerp_f(a[0], a[1], fu), lerp_f(a[2], a[3], fu), fv);
++        }
++    }
++};
++
++} // namespace
++
++void texture_fwd_sycl(const TextureKernelParams& p)
++{
++    const size_t n = (size_t)p.n * (size_t)p.imgHeight * (size_t)p.imgWidth;
++    if (n == 0)
++        return;
++    c10::xpu::XPUStream stream = c10::xpu::getCurrentXPUStream();
++    sycl::queue& q = stream.queue();
++    q.parallel_for(sycl::range<1>(n), TextureFwdFunctor{p});
++}
+diff --git a/csrc/torch/torch_bindings.cpp b/csrc/torch/torch_bindings.cpp
+index 898e17e..851f53f 100644
+--- a/csrc/torch/torch_bindings.cpp
++++ b/csrc/torch/torch_bindings.cpp
+@@ -41,6 +41,18 @@ OP_RETURN_TT        antialias_grad                      (torch::Tensor color, to
+ //------------------------------------------------------------------------
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++#ifdef NVDR_SYCL
++    // SYCL (Intel XPU) build: forward ops only (interpolate, non-mipmapped texture, rasterize). Antialias,
++    // mipmapped texture and gradient ops are still CUDA-only and are not registered.
++    m.def("get_log_level", [](void)     { return FLAGS_caffe2_log_level;  }, "get log level");
++    m.def("set_log_level", [](int level){ FLAGS_caffe2_log_level = level; }, "set log level");
++    m.def("interpolate_fwd",                    &interpolate_fwd,                       "interpolate forward op with attribute derivatives");
++    m.def("interpolate_fwd_da",                 &interpolate_fwd_da,                    "interpolate forward op without attribute derivatives");
++    m.def("texture_fwd",                        &texture_fwd,                           "texture forward op without mipmapping");
++    pybind11::class_<TextureMipWrapper>(m, "TextureMipWrapper").def(pybind11::init<>());
++    pybind11::class_<RasterizeCRStateWrapper>(m, "RasterizeCRStateWrapper").def(pybind11::init<int>());
++    m.def("rasterize_fwd_cuda",                 &rasterize_fwd_cuda,                    "rasterize forward op (SYCL build: runs on the XPU)");
++#else
+     // State classes.
+     pybind11::class_<RasterizeCRStateWrapper>(m, "RasterizeCRStateWrapper").def(pybind11::init<int>());
+     pybind11::class_<TextureMipWrapper>(m, "TextureMipWrapper").def(pybind11::init<>());
+@@ -68,6 +80,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     m.def("antialias_construct_topology_hash",  &antialias_construct_topology_hash,     "antialias topology hash construction");
+     m.def("antialias_fwd",                      &antialias_fwd,                         "antialias forward op");
+     m.def("antialias_grad",                     &antialias_grad,                        "antialias gradient op");
++#endif  // NVDR_SYCL
+ }
+ 
+ //------------------------------------------------------------------------
+diff --git a/csrc/torch/torch_common.inl b/csrc/torch/torch_common.inl
+index 74dea41..e1153f4 100644
+--- a/csrc/torch/torch_common.inl
++++ b/csrc/torch/torch_common.inl
+@@ -17,7 +17,13 @@
+ #define __func__ __FUNCTION__
+ #endif
+ 
++#ifdef NVDR_SYCL
++#define NVDR_CHECK_DEVICE(...) do { nvdr_check_xpu_device({__VA_ARGS__}, __func__, "(): Inputs " #__VA_ARGS__ " must reside on the same XPU device"); } while(0)
++#define NVDR_DEVICE_GUARD(T) c10::OptionalDeviceGuard nvdr_device_guard_(device_of(T))
++#else
+ #define NVDR_CHECK_DEVICE(...) do { TORCH_CHECK(at::cuda::check_device({__VA_ARGS__}), __func__, "(): Inputs " #__VA_ARGS__ " must reside on the same GPU device") } while(0)
++#define NVDR_DEVICE_GUARD(T) const at::cuda::OptionalCUDAGuard nvdr_device_guard_(device_of(T))
++#endif
+ #define NVDR_CHECK_CPU(...) do { nvdr_check_cpu({__VA_ARGS__}, __func__, "(): Inputs " #__VA_ARGS__ " must reside on CPU"); } while(0)
+ #define NVDR_CHECK_CONTIGUOUS(...) do { nvdr_check_contiguous({__VA_ARGS__}, __func__, "(): Inputs " #__VA_ARGS__ " must be contiguous tensors"); } while(0)
+ #define NVDR_CHECK_F32(...) do { nvdr_check_f32({__VA_ARGS__}, __func__, "(): Inputs " #__VA_ARGS__ " must be float32 tensors"); } while(0)
+@@ -26,4 +32,7 @@ inline void nvdr_check_cpu(at::ArrayRef<at::Tensor> ts,        const char* func,
+ inline void nvdr_check_contiguous(at::ArrayRef<at::Tensor> ts, const char* func, const char* err_msg) { for (const at::Tensor& t : ts) TORCH_CHECK(t.is_contiguous(), func, err_msg); }
+ inline void nvdr_check_f32(at::ArrayRef<at::Tensor> ts,        const char* func, const char* err_msg) { for (const at::Tensor& t : ts) TORCH_CHECK(t.dtype() == torch::kFloat32, func, err_msg); }
+ inline void nvdr_check_i32(at::ArrayRef<at::Tensor> ts,        const char* func, const char* err_msg) { for (const at::Tensor& t : ts) TORCH_CHECK(t.dtype() == torch::kInt32, func, err_msg); }
++#ifdef NVDR_SYCL
++inline void nvdr_check_xpu_device(at::ArrayRef<at::Tensor> ts, const char* func, const char* err_msg) { for (const at::Tensor& t : ts) TORCH_CHECK(t.device().type() == c10::DeviceType::XPU && t.device() == ts[0].device(), func, err_msg); }
++#endif
+ //------------------------------------------------------------------------
+diff --git a/csrc/torch/torch_interpolate.cpp b/csrc/torch/torch_interpolate.cpp
+index b2c99fc..fea594e 100644
+--- a/csrc/torch/torch_interpolate.cpp
++++ b/csrc/torch/torch_interpolate.cpp
+@@ -13,10 +13,12 @@
+ //------------------------------------------------------------------------
+ // Kernel prototypes.
+ 
++#ifndef NVDR_SYCL
+ void InterpolateFwdKernel   (const InterpolateKernelParams p);
+ void InterpolateFwdKernelDa (const InterpolateKernelParams p);
+ void InterpolateGradKernel  (const InterpolateKernelParams p);
+ void InterpolateGradKernelDa(const InterpolateKernelParams p);
++#endif
+ 
+ //------------------------------------------------------------------------
+ // Helper
+@@ -41,8 +43,10 @@ static void set_diff_attrs(InterpolateKernelParams& p, bool diff_attrs_all, std:
+ 
+ std::tuple<torch::Tensor, torch::Tensor> interpolate_fwd_da(torch::Tensor attr, torch::Tensor rast, torch::Tensor tri, torch::Tensor rast_db, bool diff_attrs_all, std::vector<int>& diff_attrs_vec)
+ {
+-    const at::cuda::OptionalCUDAGuard device_guard(device_of(attr));
++    NVDR_DEVICE_GUARD(attr);
++#ifndef NVDR_SYCL
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++#endif
+     InterpolateKernelParams p = {}; // Initialize all fields to zero.
+     bool enable_da = (rast_db.defined()) && (diff_attrs_all || !diff_attrs_vec.empty());
+     p.instance_mode = (attr.sizes().size() > 2) ? 1 : 0;
+@@ -98,7 +102,7 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_fwd_da(torch::Tensor attr,
+     p.attrBC = (p.instance_mode && attr.size(0) == 1) ? 1 : 0;
+ 
+     // Allocate output tensors.
+-    torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
++    torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(attr.device());
+     torch::Tensor out = torch::empty({p.depth, p.height, p.width, p.numAttr}, opts);
+     torch::Tensor out_da = torch::empty({p.depth, p.height, p.width, p.numDiffAttr * 2}, opts);
+ 
+@@ -110,6 +114,10 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_fwd_da(torch::Tensor attr,
+     NVDR_CHECK(!((uintptr_t)p.rastDB & 15), "rast_db input tensor not aligned to float4");
+     NVDR_CHECK(!((uintptr_t)p.outDA  &  7), "out_da output tensor not aligned to float2");
+ 
++#ifdef NVDR_SYCL
++    // Launch SYCL kernel on torch's current XPU queue.
++    interpolate_fwd_sycl(p, enable_da);
++#else
+     // Choose launch parameters.
+     dim3 blockSize = getLaunchBlockSize(IP_FWD_MAX_KERNEL_BLOCK_WIDTH, IP_FWD_MAX_KERNEL_BLOCK_HEIGHT, p.width, p.height);
+     dim3 gridSize  = getLaunchGridSize(blockSize, p.width, p.height, p.depth);
+@@ -118,6 +126,7 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_fwd_da(torch::Tensor attr,
+     void* args[] = {&p};
+     void* func = enable_da ? (void*)InterpolateFwdKernelDa : (void*)InterpolateFwdKernel;
+     NVDR_CHECK_CUDA_ERROR(cudaLaunchKernel(func, gridSize, blockSize, args, 0, stream));
++#endif
+ 
+     // Return results.
+     return std::tuple<torch::Tensor, torch::Tensor>(out, out_da);
+@@ -131,13 +140,16 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_fwd(torch::Tensor attr, tor
+     return interpolate_fwd_da(attr, rast, tri, empty_tensor, false, empty_vec);
+ }
+ 
++#ifndef NVDR_SYCL
+ //------------------------------------------------------------------------
+ // Gradient op.
+ 
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> interpolate_grad_da(torch::Tensor attr, torch::Tensor rast, torch::Tensor tri, torch::Tensor dy, torch::Tensor rast_db, torch::Tensor dda, bool diff_attrs_all, std::vector<int>& diff_attrs_vec)
+ {
+-    const at::cuda::OptionalCUDAGuard device_guard(device_of(attr));
++    NVDR_DEVICE_GUARD(attr);
++#ifndef NVDR_SYCL
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++#endif
+     InterpolateKernelParams p = {}; // Initialize all fields to zero.
+     bool enable_da = (rast_db.defined()) && (diff_attrs_all || !diff_attrs_vec.empty());
+     p.instance_mode = (attr.sizes().size() > 2) ? 1 : 0;
+@@ -247,4 +259,6 @@ std::tuple<torch::Tensor, torch::Tensor> interpolate_grad(torch::Tensor attr, to
+     return std::tuple<torch::Tensor, torch::Tensor>(std::get<0>(result), std::get<1>(result));
+ }
+ 
++#endif  // NVDR_SYCL
++
+ //------------------------------------------------------------------------
+diff --git a/csrc/torch/torch_rasterize_sycl.cpp b/csrc/torch/torch_rasterize_sycl.cpp
+new file mode 100644
+index 0000000..7be1a4b
+--- /dev/null
++++ b/csrc/torch/torch_rasterize_sycl.cpp
+@@ -0,0 +1,90 @@
++// SYCL (Intel XPU) torch wrapper for the rasterize forward op. Same signature and semantics as the CUDA op in
++// torch_rasterize.cpp, without depth peeling (peeling_idx must be <= 0, as CUDA treats peeling_idx > 0 as peeling). The op keeps the name rasterize_fwd_cuda so
++// the Python layer (RasterizeCudaContext) works unchanged in the SYCL build; the device is the XPU device index.
++
++#include "torch_common.inl"
++#include "torch_types.h"
++#include "../common/rasterize.h"
++#include "../common/cudaraster/impl/Constants.hpp"
++#include "../common/cudaraster/sycl/cudaraster_sycl.h"
++
++RasterizeCRStateWrapper::RasterizeCRStateWrapper(int deviceIdx)
++: cr(nullptr), cudaDeviceIdx(deviceIdx)
++{
++}
++
++RasterizeCRStateWrapper::~RasterizeCRStateWrapper(void)
++{
++}
++
++std::tuple<torch::Tensor, torch::Tensor> rasterize_fwd_cuda(RasterizeCRStateWrapper& stateWrapper, torch::Tensor pos, torch::Tensor tri, std::tuple<int, int> resolution, torch::Tensor ranges, int peeling_idx)
++{
++    NVDR_DEVICE_GUARD(pos);
++    NVDR_CHECK(peeling_idx <= 0, "depth peeling is not supported by the SYCL rasterizer");
++    NVDR_CHECK_DEVICE(pos, tri);
++    NVDR_CHECK_CPU(ranges);
++    NVDR_CHECK_CONTIGUOUS(pos, tri, ranges);
++    NVDR_CHECK_F32(pos);
++    NVDR_CHECK_I32(tri, ranges);
++    NVDR_CHECK(pos.get_device() == stateWrapper.cudaDeviceIdx, "rasterizer context must reside on the same device as input tensors");
++
++    // Determine instance mode and check input dimensions.
++    const bool instance_mode = pos.sizes().size() > 2;
++    if (instance_mode)
++        NVDR_CHECK(pos.sizes().size() == 3 && pos.size(0) > 0 && pos.size(1) > 0 && pos.size(2) == 4, "instance mode - pos must have shape [>0, >0, 4]");
++    else
++    {
++        NVDR_CHECK(pos.sizes().size() == 2 && pos.size(0) > 0 && pos.size(1) == 4, "range mode - pos must have shape [>0, 4]");
++        NVDR_CHECK(ranges.sizes().size() == 2 && ranges.size(0) > 0 && ranges.size(1) == 2, "range mode - ranges must have shape [>0, 2]");
++    }
++    NVDR_CHECK(tri.sizes().size() == 2 && tri.size(0) > 0 && tri.size(1) == 3, "tri must have shape [>0, 3]");
++
++    const int height_out = std::get<0>(resolution);
++    const int width_out = std::get<1>(resolution);
++    NVDR_CHECK(height_out > 0 && width_out > 0, "resolution must be [>0, >0]");
++    const int depth = instance_mode ? (int)pos.size(0) : (int)ranges.size(0);
++
++    // Rasterize (triangle ids), then the shader pass computes barycentrics, depth and derivatives.
++    CR::CRSyclDrawArgs args;
++    args.pos = pos;
++    args.tri = tri;
++    args.width = width_out;
++    args.height = height_out;
++    args.numImages = depth;
++    args.instanceMode = instance_mode;
++    if (!instance_mode)
++    {
++        torch::Tensor r = ranges.contiguous();
++        const int32_t* rp = r.data_ptr<int32_t>();
++        args.ranges.assign(rp, rp + 2 * depth);
++    }
++    torch::Tensor colorIds = CR::crsycl_rasterize_ids(args); // (depth, bufH, bufW) int32
++
++    const int height = (height_out + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    const int width = (width_out + CR_TILE_SIZE - 1) & (-CR_TILE_SIZE);
++    torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(pos.device());
++    torch::Tensor out = torch::empty({depth, height_out, width_out, 4}, opts);
++    torch::Tensor out_db = torch::empty({depth, height_out, width_out, 4}, opts);
++
++    RasterizeCudaFwdShaderParams p;
++    p.pos = pos.data_ptr<float>();
++    p.tri = tri.data_ptr<int>();
++    p.in_idx = colorIds.data_ptr<int>();
++    p.out = out.data_ptr<float>();
++    p.out_db = out_db.data_ptr<float>();
++    p.numTriangles = (int)tri.size(0);
++    p.numVertices = instance_mode ? (int)pos.size(1) : (int)pos.size(0);
++    p.width_in = width;
++    p.height_in = height;
++    p.width_out = width_out;
++    p.height_out = height_out;
++    p.depth = depth;
++    p.instance_mode = instance_mode ? 1 : 0;
++    p.xs = 2.f / (float)width_out;
++    p.xo = 1.f / (float)width_out - 1.f;
++    p.ys = 2.f / (float)height_out;
++    p.yo = 1.f / (float)height_out - 1.f;
++
++    rasterize_fwd_shader_sycl(p);
++    return std::tuple<torch::Tensor, torch::Tensor>(out, out_db);
++}
+diff --git a/csrc/torch/torch_texture_sycl.cpp b/csrc/torch/torch_texture_sycl.cpp
+new file mode 100644
+index 0000000..1d05a0e
+--- /dev/null
++++ b/csrc/torch/torch_texture_sycl.cpp
+@@ -0,0 +1,47 @@
++// SYCL (Intel XPU) torch wrapper for the forward texture op without mipmapping (see common/texture.sycl).
++// Replaces the CUDA-only texture_fwd_mip path for the SYCL build; mipmapped and cube-map modes are rejected here.
++
++#include "torch_common.inl"
++#include "torch_types.h"
++#include "../common/texture.h"
++
++torch::Tensor texture_fwd(torch::Tensor tex, torch::Tensor uv, int filter_mode, int boundary_mode)
++{
++    NVDR_DEVICE_GUARD(tex);
++    TextureKernelParams p = {}; // Initialize all fields to zero.
++
++    NVDR_CHECK(filter_mode == TEX_MODE_NEAREST || filter_mode == TEX_MODE_LINEAR,
++               "texture_fwd: the SYCL build supports only nearest and linear filtering (mipmapped modes are CUDA-only)");
++    NVDR_CHECK(boundary_mode == TEX_BOUNDARY_MODE_WRAP || boundary_mode == TEX_BOUNDARY_MODE_CLAMP || boundary_mode == TEX_BOUNDARY_MODE_ZERO,
++               "texture_fwd: the SYCL build supports only wrap, clamp and zero boundaries (cube maps are CUDA-only)");
++    p.filterMode = filter_mode;
++    p.enableMip = 0;
++    p.boundaryMode = boundary_mode;
++
++    NVDR_CHECK_DEVICE(tex, uv);
++    NVDR_CHECK_CONTIGUOUS(tex, uv);
++    NVDR_CHECK_F32(tex, uv);
++
++    NVDR_CHECK(tex.sizes().size() == 4 && tex.size(0) > 0 && tex.size(1) > 0 && tex.size(2) > 0 && tex.size(3) > 0, "tex must have shape[>0, >0, >0, >0]");
++    NVDR_CHECK(uv.sizes().size() == 4 && uv.size(0) > 0 && uv.size(1) > 0 && uv.size(2) > 0 && uv.size(3) == 2, "uv must have shape [>0, >0, >0, 2]");
++    NVDR_CHECK(tex.size(0) == 1 || tex.size(0) == uv.size(0), "minibatch size mismatch between inputs tex, uv");
++    NVDR_CHECK(tex.size(1) <= (1 << TEX_MAX_MIP_LEVEL) && tex.size(2) <= (1 << TEX_MAX_MIP_LEVEL), "texture size too large");
++
++    p.texDepth  = tex.size(0);
++    p.texHeight = tex.size(1);
++    p.texWidth  = tex.size(2);
++    p.channels  = tex.size(3);
++    p.n         = uv.size(0);
++    p.imgHeight = uv.size(1);
++    p.imgWidth  = uv.size(2);
++
++    p.tex[0] = tex.data_ptr<float>();
++    p.uv = uv.data_ptr<float>();
++
++    torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(tex.device());
++    torch::Tensor out = torch::empty({p.n, p.imgHeight, p.imgWidth, p.channels}, opts);
++    p.out = out.data_ptr<float>();
++
++    texture_fwd_sycl(p);
++    return out;
++}
+diff --git a/nvdiffrast/torch/ops.py b/nvdiffrast/torch/ops.py
+index 3c2466f..26b6fc4 100644
+--- a/nvdiffrast/torch/ops.py
++++ b/nvdiffrast/torch/ops.py
+@@ -59,11 +59,19 @@ class RasterizeCudaContext:
+         Returns:
+           The newly created Cuda rasterizer context.
+         '''
++        # The same context serves CUDA and the SYCL (Intel XPU) build; the device module follows the requested
++        # device type, else whichever accelerator is available.
++        if device is not None and torch.device(device).type == 'xpu':
++            dev_mod = torch.xpu
++        elif device is not None and torch.device(device).type == 'cuda':
++            dev_mod = torch.cuda
++        else:
++            dev_mod = torch.cuda if torch.cuda.is_available() else torch.xpu
+         if device is None:
+-            cuda_device_idx = torch.cuda.current_device()
++            cuda_device_idx = dev_mod.current_device()
+         else:
+-            with torch.cuda.device(device):
+-                cuda_device_idx = torch.cuda.current_device()
++            with dev_mod.device(device):
++                cuda_device_idx = dev_mod.current_device()
+         self.cpp_wrapper = _nvdiffrast_c.RasterizeCRStateWrapper(cuda_device_idx)
+         self.active_depth_peeler = None
+ 
+diff --git a/setup.py b/setup.py
+index 1c604e6..8fa46a6 100644
+--- a/setup.py
++++ b/setup.py
+@@ -11,6 +11,7 @@ import os
+ 
+ # Print an error message if there's no PyTorch installed.
+ try:
++    import torch
+     from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ except ImportError:
+     # This happens if the user runs 'pip install' with default build isolation
+@@ -22,8 +23,40 @@ except ImportError:
+     print("*" * 70 + "\n\n")
+     exit(1)
+ 
+-setuptools.setup(
+-    ext_modules=[
++# Backend selection (same convention as enabling/DROID-SLAM):
++#   NVDIFFRAST_BACKEND=cuda|sycl picks one explicitly (needed on image-build hosts with no visible GPU).
++#   Otherwise: an XPU is used when there is no CUDA device and an XPU is visible, else CUDA (upstream default).
++# The extension is always named _nvdiffrast_c. The SYCL build is forward-only and currently covers
++# interpolate and non-mipmapped texture forward; rasterize, mipmapped texture, cube maps, antialias and
++# gradient ops remain CUDA-only.
++backend = os.environ.get("NVDIFFRAST_BACKEND", "").lower()
++if not backend:
++    has_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
++    backend = "sycl" if (has_xpu and not torch.cuda.is_available()) else "cuda"
++if backend not in ("cuda", "sycl"):
++    raise SystemExit(f"NVDIFFRAST_BACKEND must be 'cuda' or 'sycl', got {backend!r}")
++
++if backend == "sycl":
++    from torch.utils.cpp_extension import SyclExtension
++    ext = SyclExtension(
++        "_nvdiffrast_c",
++        sources=[
++            "csrc/common/interpolate.sycl",
++            "csrc/common/texture.sycl",
++            "csrc/common/rasterize.sycl",
++            "csrc/common/cudaraster/sycl/cudaraster_sycl.sycl",
++            "csrc/torch/torch_bindings.cpp",
++            "csrc/torch/torch_interpolate.cpp",
++            "csrc/torch/torch_texture_sycl.cpp",
++            "csrc/torch/torch_rasterize_sycl.cpp",
++        ],
++        extra_compile_args={
++            "cxx": ["-DNVDR_TORCH", "-DNVDR_SYCL"],
++        },
++    )
++    ext_modules = [ext]
++else:
++    ext_modules = [
+         CUDAExtension(
+             "_nvdiffrast_c",
+             sources=[
+@@ -50,6 +83,9 @@ setuptools.setup(
+                 "nvcc": ["-DNVDR_TORCH", "-lineinfo"],
+             },
+         )
+-    ],
++    ]
++
++setuptools.setup(
++    ext_modules=ext_modules,
+     cmdclass={"build_ext": BuildExtension},
+ )

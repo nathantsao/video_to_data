@@ -14,6 +14,7 @@ from pytorch3d.renderer import (
 )
 from pytorch3d.structures import Meshes
 from pytorch3d.utils import cameras_from_opencv_projection
+from v2d.common.device import get_device
 
 
 class GPURenderer:
@@ -26,14 +27,14 @@ class GPURenderer:
     def __init__(
         self,
         image_size: tuple[int, int],
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
     ):
         """
         Args:
             image_size: (width, height) of the render target in pixels.
-            device: torch device.
+            device: torch device; defaults to the sam3d_body backend.
         """
-        self.device = torch.device(device)
+        self.device = torch.device(device) if device is not None else get_device(module="sam3d_body")
         self.W, self.H = image_size
         self._overlay_renderer: MeshRenderer | None = None
 

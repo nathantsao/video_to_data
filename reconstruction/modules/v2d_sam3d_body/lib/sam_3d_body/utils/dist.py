@@ -262,14 +262,14 @@ def get_comm_device(group: Optional[ProcessGroup] = None) -> torch.device:
         import torch_npu  # noqa: F401
 
         return torch.device("npu", torch.npu.current_device())
-    elif backend == torch_dist.Backend.NCCL:
-        return torch.device("cuda", torch.cuda.current_device())
+    elif backend in (torch_dist.Backend.NCCL, "xccl", "smddp"):
+        from v2d.common.device import get_device
+
+        return get_device()
     elif backend == "cncl":
         import torch_mlu  # noqa: F401
 
         return torch.device("mlu", torch.mlu.current_device())
-    elif backend == "smddp":
-        return torch.device("cuda", torch.cuda.current_device())
     else:
         # GLOO and MPI backends use cpu device by default
         return torch.device("cpu")
@@ -440,10 +440,9 @@ def broadcast_object_list(
     Note:
         For NCCL-based process groups, internal tensor representations of
         objects must be moved to the GPU device before communication starts.
-        In this case, the used device is given by
-        ``torch.cuda.current_device()`` and it is the user's responsibility to
-        ensure that this is correctly set so that each rank has an individual
-        GPU, via ``torch.cuda.set_device()``.
+        In this case, the used device is the accelerator's current device, and it is the user's
+        responsibility to ensure that each rank has an individual accelerator, selected before
+        the group is created.
 
     Examples:
         >>> import torch

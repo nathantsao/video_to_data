@@ -4,6 +4,7 @@ import argparse
 import os
 import subprocess
 
+from v2d.docker.backend import image_ref, proxy_env_args
 from v2d.anycalib.docker._config import IMAGE_NAME, MODULES_DIR
 
 DEFAULT_MODEL_ID = "anycalib_gen"
@@ -16,15 +17,15 @@ def run_download(output_dir: str, model_id: str = DEFAULT_MODEL_ID, dev: bool = 
 
     cmd = [
         "docker", "run", "--rm",
-        "--gpus", "all",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-e", "TORCH_HOME=/data/weights",
+        *proxy_env_args(),
         "-v", f"{output_dir}:/data/weights",
     ]
     if dev:
         cmd += ["-v", f"{MODULES_DIR}:/workspace"]
     cmd += [
-        IMAGE_NAME,
+        image_ref(IMAGE_NAME),
         "python", "-m", "v2d.anycalib.lib.download_weights",
         "--output_dir", "/data/weights",
         "--model_id", model_id,

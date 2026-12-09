@@ -350,7 +350,8 @@ class FrameCache:
             if self.depth is not None:
                 self.depth = self.depth.pin_memory()
             self.valid_mask = self.valid_mask.pin_memory()
-        except RuntimeError:
+        except (RuntimeError, NotImplementedError):
+            # No pinned-memory allocator for this backend (e.g. CPU-only torch): keep pageable memory.
             pass
 
     def get(self, t: int, device) -> dict:

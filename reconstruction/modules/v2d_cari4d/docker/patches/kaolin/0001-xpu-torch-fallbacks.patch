@@ -1,0 +1,46 @@
+From 6db0964967d1b1249e54dfee5c2b6ea473f753fe Mon Sep 17 00:00:00 2001
+From: "Tsao, Nathan" <325940705+nathantsao@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 12:33:09 +0800
+Subject: [PATCH] XPU: run point-to-mesh and check_sign without CUDA-only paths
+
+---
+ kaolin/metrics/trianglemesh.py | 3 ++-
+ kaolin/ops/mesh/check_sign.py  | 7 ++++---
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/kaolin/metrics/trianglemesh.py b/kaolin/metrics/trianglemesh.py
+index 94e8118..74abd93 100644
+--- a/kaolin/metrics/trianglemesh.py
++++ b/kaolin/metrics/trianglemesh.py
+@@ -229,7 +229,8 @@ def _unbatched_naive_point_to_mesh_distance(points, face_vertices):
+ 
+     _, min_dist_idx = torch.min(all_dist, dim=-1)
+     dist_type = all_types[torch.arange(num_points, device=device), min_dist_idx]
+-    torch.cuda.synchronize()
++    if device.type == 'cuda':
++        torch.cuda.synchronize()
+ 
+     # Recompute the shortest distances
+     # This reduce the backward pass to the closest faces instead of all faces
+diff --git a/kaolin/ops/mesh/check_sign.py b/kaolin/ops/mesh/check_sign.py
+index 7f6014c..ccfde3d 100644
+--- a/kaolin/ops/mesh/check_sign.py
++++ b/kaolin/ops/mesh/check_sign.py
+@@ -147,10 +147,11 @@ def check_sign(verts, faces, points, hash_resolution=512):
+             contains = _unbatched_check_sign_cuda(verts[i_batch], faces, points[i_batch])
+             results.append(contains)
+     else:
++        # TriangleHash is a CPU-only C++ op; query on host and return to the input device.
+         for i_batch in range(verts.shape[0]):
+-            intersector = _UnbatchedMeshIntersector(verts[i_batch], faces, hash_resolution)
+-            contains = intersector.query(points[i_batch])
+-            results.append(contains)
++            intersector = _UnbatchedMeshIntersector(verts[i_batch].cpu(), faces.cpu(), hash_resolution)
++            contains = intersector.query(points[i_batch].cpu())
++            results.append(contains.to(device))
+ 
+     return torch.stack(results)
+ 
+-- 
+2.43.0
+

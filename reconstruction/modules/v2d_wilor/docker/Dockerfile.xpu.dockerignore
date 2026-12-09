@@ -1,0 +1,11 @@
+# Keeps the pinned xpu patch series in the build context; the rest of docker/ stays out.
+*/docker/*
+!v2d_wilor/docker/patches/
+*/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git/
+*/.git/
+*/.gitignore
+*/.dockerignore

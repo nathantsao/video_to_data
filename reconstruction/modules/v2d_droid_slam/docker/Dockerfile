@@ -30,8 +30,12 @@ RUN pip install --no-cache-dir torch-scatter -f https://data.pyg.org/whl/torch-2
 
 RUN git clone --recursive https://github.com/princeton-vl/DROID-SLAM.git /opt/droid-slam
 
+COPY v2d_droid_slam/docker/patches/ /tmp/lietorch_patches/
+
 RUN cd /opt/droid-slam/thirdparty/lietorch && \
-    TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0" pip install --no-build-isolation -e .
+    for p in /tmp/lietorch_patches/*.patch; do git apply --verbose "$p"; done && \
+    TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0" pip install --no-build-isolation -e . && \
+    rm -rf /tmp/lietorch_patches
 
 RUN cd /opt/droid-slam && \
     TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0" pip install --no-build-isolation -e .

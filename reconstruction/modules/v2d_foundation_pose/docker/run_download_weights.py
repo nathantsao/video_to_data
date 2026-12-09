@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import subprocess
 import os
-from v2d.foundation_pose.docker._config import IMAGE_NAME, MODULES_DIR
+from v2d.docker.backend import image_ref, proxy_env_args
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, backend_resolve, IMAGE_NAME, MODULES_DIR
 
 
 def run_download(
     output_dir: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     accept_nvidia_model_eula: bool = False,
     dev: bool = False,
 ) -> None:
@@ -18,15 +19,16 @@ def run_download(
         "docker", "run", "--rm",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-e", "HOME=/tmp",
+        *proxy_env_args(),
         "-v", f"{output_dir}:/data/weights",
     ]
     if dev:
         cmd += ["-v", f"{MODULES_DIR}:/workspace"]
     cmd += [
-        IMAGE_NAME,
+        image_ref(IMAGE_NAME),
         "python", "-m", "v2d.foundation_pose.lib.download_weights",
         "--output_dir", "/data/weights",
-        "--backend", backend,
+        "--backend", backend_resolve(backend),
     ]
     if accept_nvidia_model_eula:
         cmd.append("--accept_nvidia_model_eula")
@@ -39,8 +41,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Download FoundationPose weights")
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory for weights")
     parser.add_argument(
-        "--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"),
-        default="nvidia_tensorrt",
+        "--backend", choices=BACKEND_CHOICES,
+        default=None,
     )
     parser.add_argument("--accept_nvidia_model_eula", action="store_true")
     parser.add_argument("--dev", action="store_true", help="Mount local modules for development")

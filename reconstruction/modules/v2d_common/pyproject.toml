@@ -11,7 +11,8 @@ description = "Common data types shared across v2d services"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
-    "Pillow",
+    # Pillow 13 removed the `mode` argument of Image.fromarray, which is used throughout.
+    "Pillow<13",
     "scipy",
 ]
 

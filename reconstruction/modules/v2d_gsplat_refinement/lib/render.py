@@ -26,7 +26,7 @@ from .gaussians import GaussianFrame
 # Lazy import to keep import-time light when only running tests on CPU
 # without gsplat installed (e.g. unit tests of io.py).
 def _rasterization():
-    from gsplat.rendering import rasterization
+    from .raster import rasterization
     return rasterization
 
 

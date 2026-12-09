@@ -11,6 +11,7 @@ import uuid
 
 import torch
 
+from v2d.common.device import get_device
 import Utils
 from learning.training.predict_score import *
 from learning.training.predict_pose_refine import *
@@ -146,8 +147,8 @@ class FoundationPose:
     pcd = pcd.voxel_down_sample(self.vox_size)
     self.max_xyz = np.asarray(pcd.points).max(axis=0)
     self.min_xyz = np.asarray(pcd.points).min(axis=0)
-    self.pts = torch.tensor(np.asarray(pcd.points), dtype=torch.float32, device='cuda')
-    self.normals = F.normalize(torch.tensor(np.asarray(pcd.normals), dtype=torch.float32, device='cuda'), dim=-1)
+    self.pts = torch.tensor(np.asarray(pcd.points), dtype=torch.float32, device=get_device(module='cari4d'))
+    self.normals = F.normalize(torch.tensor(np.asarray(pcd.normals), dtype=torch.float32, device=get_device(module='cari4d')), dim=-1)
     logging.info(f'self.pts:{self.pts.shape}')
     self.mesh_path = None
     self.mesh = mesh
@@ -157,18 +158,19 @@ class FoundationPose:
     self.mesh_tensors = make_mesh_tensors(self.mesh)
 
     if symmetry_tfs is None:
-      self.symmetry_tfs = torch.eye(4).float().cuda()[None]
+      self.symmetry_tfs = torch.eye(4).float().to(get_device(module='cari4d'))[None]
     else:
-      self.symmetry_tfs = torch.as_tensor(symmetry_tfs, device='cuda', dtype=torch.float)
+      self.symmetry_tfs = torch.as_tensor(symmetry_tfs, device=get_device(module='cari4d'), dtype=torch.float)
 
     logging.info("reset done")
 
   def get_tf_to_centered_mesh(self):
-    tf_to_center = torch.eye(4, dtype=torch.float, device='cuda')
-    tf_to_center[:3,3] = -torch.as_tensor(self.model_center, device='cuda', dtype=torch.float)
+    tf_to_center = torch.eye(4, dtype=torch.float, device=get_device(module='cari4d'))
+    tf_to_center[:3,3] = -torch.as_tensor(self.model_center, device=get_device(module='cari4d'), dtype=torch.float)
     return tf_to_center
 
-  def to_device(self, s='cuda:0'):
+  def to_device(self, s=None):
+    s = str(get_device(module='cari4d')) if s is None else s
     for k in self.__dict__:
       self.__dict__[k] = self.__dict__[k]
       if torch.is_tensor(self.__dict__[k]) or isinstance(self.__dict__[k], nn.Module):
@@ -198,7 +200,7 @@ class FoundationPose:
     rot_grid = np.asarray(rot_grid)
     rot_grid = cluster_poses(30, 99999, rot_grid, self.symmetry_tfs.data.cpu().numpy())
     rot_grid = np.asarray(rot_grid)
-    self.rot_grid = torch.as_tensor(rot_grid, device='cuda', dtype=torch.float)
+    self.rot_grid = torch.as_tensor(rot_grid, device=get_device(module='cari4d'), dtype=torch.float)
 
   def generate_random_pose_hypo(self, K, rgb, depth, mask, scene_pts=None):
     '''
@@ -206,7 +208,7 @@ class FoundationPose:
     '''
     ob_in_cams = self.rot_grid.clone()
     center = self.guess_translation(depth=depth, mask=mask, K=K)
-    ob_in_cams[:,:3,3] = torch.tensor(center, device='cuda', dtype=torch.float).reshape(1,3)
+    ob_in_cams[:,:3,3] = torch.tensor(center, device=get_device(module='cari4d'), dtype=torch.float).reshape(1,3)
     return ob_in_cams
 
 
@@ -232,14 +234,15 @@ class FoundationPose:
     return center.reshape(3)
 
   def prepare_registration_frame(self, K, rgb, depth, ob_mask, tensor_residency=False):
-    depth_filtered = erode_depth(depth, radius=2, device='cuda')
-    depth_filtered = bilateral_filter_depth(depth_filtered, radius=2, device='cuda')
+    device = get_device(module='cari4d')
+    depth_filtered = erode_depth(depth, radius=2, device=device)
+    depth_filtered = bilateral_filter_depth(depth_filtered, radius=2, device=device)
     xyz_map = depth2xyzmap(depth_filtered, K)
     prepared = {'depth': depth_filtered, 'xyz_map': xyz_map}
     if tensor_residency:
-      prepared['rgb_tensor'] = torch.as_tensor(rgb, device='cuda', dtype=torch.float)
-      prepared['depth_tensor'] = torch.as_tensor(depth_filtered, device='cuda', dtype=torch.float)
-      prepared['xyz_map_tensor'] = torch.as_tensor(xyz_map, device='cuda', dtype=torch.float)
+      prepared['rgb_tensor'] = torch.as_tensor(rgb, device=device, dtype=torch.float)
+      prepared['depth_tensor'] = torch.as_tensor(depth_filtered, device=device, dtype=torch.float)
+      prepared['xyz_map_tensor'] = torch.as_tensor(xyz_map, device=device, dtype=torch.float)
     return prepared
 
   def register(self, K, rgb, depth, ob_mask, ob_id=None, glctx=None, iteration=5, obj_vis=None, vis_score_path=None, vis_refine_path=None, rgb_only=False, seed=0, both_depth_and_rgb=False, prepared_frame=None, tensor_residency=False, return_score_pose_data=False):
@@ -250,13 +253,13 @@ class FoundationPose:
 
     if self.glctx is None:
       if glctx is None:
-        self.glctx = dr.RasterizeCudaContext()
+        self.glctx = dr.RasterizeCudaContext(str(get_device(module='cari4d')))
       else:
         self.glctx = glctx
 
     if prepared_frame is None:
-      depth = erode_depth(depth, radius=2, device='cuda')
-      depth = bilateral_filter_depth(depth, radius=2, device='cuda')
+      depth = erode_depth(depth, radius=2, device=get_device(module='cari4d'))
+      depth = bilateral_filter_depth(depth, radius=2, device=get_device(module='cari4d'))
       xyz_map = depth2xyzmap(depth, K)
       rgb_for_model = rgb
       depth_for_model = depth
@@ -297,15 +300,15 @@ class FoundationPose:
       if np.allclose(center, np.zeros(3)):
         logging.info(f'center is all zero, use previous center')
         center = self.pose_last[..., :3, 3].clone().cpu().numpy()
-      poses = torch.as_tensor(poses, device='cuda', dtype=torch.float)
-      poses[:,:3,3] = torch.as_tensor(center.reshape(1,3), device='cuda')
+      poses = torch.as_tensor(poses, device=get_device(module='cari4d'), dtype=torch.float)
+      poses[:,:3,3] = torch.as_tensor(center.reshape(1,3), device=get_device(module='cari4d'))
     else:
       center = self.guess_translation(depth=depth, mask=ob_mask, K=K)
       if np.allclose(center, np.zeros(3)):
         logging.info(f'center is all zero, use previous center')
         center = self.pose_last[..., :3, 3].clone().cpu().numpy()
       poses = self.rot_grid.clone()
-      poses[:,:3,3] = torch.as_tensor(center.reshape(1,3), device='cuda')
+      poses[:,:3,3] = torch.as_tensor(center.reshape(1,3), device=get_device(module='cari4d'))
 
     if both_depth_and_rgb:
       # refiner to predict using both depth and rgb mode 
@@ -375,11 +378,12 @@ class FoundationPose:
       logging.info("Please init pose by register first")
       raise RuntimeError
 
-    depth = torch.as_tensor(depth, device='cuda', dtype=torch.float)
-    depth = erode_depth(depth, radius=2, device='cuda')
-    depth = bilateral_filter_depth(depth, radius=2, device='cuda')
+    device = get_device(module='cari4d')
+    depth = torch.as_tensor(depth, device=device, dtype=torch.float)
+    depth = erode_depth(depth, radius=2, device=device)
+    depth = bilateral_filter_depth(depth, radius=2, device=device)
 
-    xyz_map = depth2xyzmap_batch(depth[None], torch.as_tensor(K, dtype=torch.float, device='cuda')[None], zfar=np.inf)[0]
+    xyz_map = depth2xyzmap_batch(depth[None], torch.as_tensor(K, dtype=torch.float, device=device)[None], zfar=np.inf)[0]
 
     pose, vis = self.refiner.predict(mesh=self.mesh, mesh_tensors=self.mesh_tensors, rgb=rgb, depth=depth, K=K,
                                      ob_in_cams=self.pose_last.reshape(1,4,4).data.cpu().numpy(), normal_map=None,

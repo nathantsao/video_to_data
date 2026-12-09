@@ -1,0 +1,25 @@
+From fb604432a91c80f842438096a9b048a52c62f057 Mon Sep 17 00:00:00 2001
+From: "Tsao, Nathan" <325940705+nathantsao@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:38:48 +0800
+Subject: [PATCH 1/2] fix: map wilor checkpoint to cpu on load for xpu
+
+---
+ wilor_mini/pipelines/wilor_hand_pose3d_estimation_pipeline.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/wilor_mini/pipelines/wilor_hand_pose3d_estimation_pipeline.py b/wilor_mini/pipelines/wilor_hand_pose3d_estimation_pipeline.py
+index 056eedf..97eba4c 100644
+--- a/wilor_mini/pipelines/wilor_hand_pose3d_estimation_pipeline.py
++++ b/wilor_mini/pipelines/wilor_hand_pose3d_estimation_pipeline.py
+@@ -62,7 +62,7 @@ class WiLorHandPose3dEstimationPipeline:
+             self.logger.info(f"download wilor pretrained model {wilor_model_path} from huggingface")
+             hf_hub_download(repo_id=self.WILOR_MINI_REPO_ID, subfolder="pretrained_models", filename="wilor_final.ckpt",
+                             local_dir=wilor_pretrained_dir)
+-        self.wilor_model.load_state_dict(torch.load(wilor_model_path)["state_dict"], strict=False)
++        self.wilor_model.load_state_dict(torch.load(wilor_model_path, map_location="cpu")["state_dict"], strict=False)
+         self.wilor_model.eval()
+         self.wilor_model.to(self.device, dtype=self.dtype)
+ 
+-- 
+2.43.0
+

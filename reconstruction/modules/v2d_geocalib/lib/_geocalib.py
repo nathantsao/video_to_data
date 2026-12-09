@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from v2d.common.datatypes import CameraDistortion, CameraIntrinsics
+from v2d.common.device import get_device
 
 
 _MODEL_CACHE: dict[tuple[str, str | None, str], object] = {}
@@ -125,7 +126,7 @@ def predict_calibration(
 ) -> tuple[CameraIntrinsics, CameraDistortion, dict]:
     """Run GeoCalib on one image tensor in RGB CHW/BCHW [0, 1] format."""
     if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = str(get_device())
     model = _get_model(weights_path, weights=weights, device=device)
     image = image.to(device)
     result = model.calibrate(image, camera_model=camera_model)

@@ -1,0 +1,15 @@
+# Shared oneAPI DPC++ compiler layer for the SYCL-built XPU modules (droid_slam, gsplat_refinement, sam3d_body).
+# Built on v2d_base:xpu. Pinned to the 2026.1 compiler to match torch's bundled intel-sycl-rt 2026.1 (libsycl ABI).
+ARG BASE_IMAGE=v2d_base:xpu
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends wget gpg ca-certificates \
+    && wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi.gpg] https://apt.repos.intel.com/oneapi all main" \
+       > /etc/apt/sources.list.d/oneapi.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp=2026.1.1-325 intel-ocloc \
+    && rm -rf /var/lib/apt/lists/*

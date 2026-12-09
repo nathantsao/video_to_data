@@ -34,6 +34,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from v2d.common.device import get_device
+
 
 # ---------------------------------------------------------------------------
 # Quaternion helpers
@@ -226,10 +228,11 @@ class HandGaussians(nn.Module):
         init_scale: float,
         init_color: torch.Tensor,    # (3,) skin tone
         init_opacity: float = 0.9,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
         subsample_indices: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
+        device = get_device() if device is None else device
         self.is_right = bool(is_right)
         # Optionally allocate params for a strict subset of MANO vertices
         # to control hand Gaussian count without the LBS skinning getting
@@ -404,7 +407,7 @@ def init_hand_gaussians(
     init_opacity: float = 0.9,
     init_scale_factor: float = 1.0,
     skin_tone: tuple[float, float, float] = (0.72, 0.55, 0.45),
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
     subsample_indices: torch.Tensor | None = None,
 ) -> HandGaussians:
     init_color = torch.tensor(skin_tone, dtype=torch.float32)
@@ -503,7 +506,7 @@ def init_wrist_attached_gaussians(
     init_opacity: float = 0.5,
     init_scale_factor: float = 1.0,
     skin_tone: tuple[float, float, float] = (0.72, 0.55, 0.45),
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
     seed: int = 0,
 ) -> WristAttachedGaussians:
     """Sprinkle ``n`` Gaussians clustered at the wrist origin.
@@ -513,6 +516,7 @@ def init_wrist_attached_gaussians(
     (useful if you want some initial spatial spread; otherwise the optimizer
     has to break the perfect overlap via gradient noise).
     """
+    device = get_device() if device is None else device
     g = torch.Generator(device="cpu").manual_seed(seed)
     if init_radius > 0:
         # Uniform-in-ball sampling.
@@ -699,10 +703,11 @@ class HandFaceGaussians(nn.Module):
         normal_thin_factor: float = 0.25,
         init_opacity:  float = 0.9,
         init_scale_factor: float = 1.0,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
         subsample_face_indices: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
+        device = get_device() if device is None else device
         self.is_right = bool(is_right)
         rest_vertices = rest_vertices.to(device)
         faces = faces.to(device, dtype=torch.long)
@@ -801,7 +806,7 @@ def init_hand_face_gaussians(
     hand_scale_init: float = 1.0,
     init_opacity: float = 0.9,
     init_scale_factor: float = 1.0,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
     subsample_face_indices: torch.Tensor | None = None,
 ) -> HandFaceGaussians:
     import numpy as np

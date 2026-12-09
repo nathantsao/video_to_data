@@ -9,13 +9,19 @@
 
 import os, sys, time,torch,pickle,trimesh,itertools,pdb,zipfile,datetime,imageio,gzip,logging,joblib,importlib,uuid,signal,multiprocessing,psutil,subprocess,tarfile,scipy,argparse
 from pytorch3d.transforms import so3_log_map,so3_exp_map,se3_exp_map,se3_log_map,matrix_to_axis_angle,matrix_to_euler_angles,euler_angles_to_matrix, rotation_6d_to_matrix
-from pytorch3d.renderer import FoVPerspectiveCameras, PerspectiveCameras, look_at_view_transform, look_at_rotation, RasterizationSettings, MeshRenderer, MeshRasterizer, BlendParams, SoftSilhouetteShader, HardPhongShader, PointLights, TexturesVertex
-from pytorch3d.renderer.mesh.rasterize_meshes import barycentric_coordinates
-from pytorch3d.renderer.mesh.shader import SoftDepthShader, HardFlatShader
-from pytorch3d.renderer.mesh.textures import Textures
-from pytorch3d.structures import Meshes
+try:  # v2d: unused here; needs the compiled pytorch3d extension, which the XPU image does not build
+  from pytorch3d.renderer import FoVPerspectiveCameras, PerspectiveCameras, look_at_view_transform, look_at_rotation, RasterizationSettings, MeshRenderer, MeshRasterizer, BlendParams, SoftSilhouetteShader, HardPhongShader, PointLights, TexturesVertex
+  from pytorch3d.renderer.mesh.rasterize_meshes import barycentric_coordinates
+  from pytorch3d.renderer.mesh.shader import SoftDepthShader, HardFlatShader
+  from pytorch3d.renderer.mesh.textures import Textures
+  from pytorch3d.structures import Meshes
+except ImportError:
+  pass
 from scipy.interpolate import griddata
-import nvdiffrast.torch as dr
+try:  # v2d: kept only for the upstream demo scripts that star-import Utils; rendering goes through v2d.rasterize
+  import nvdiffrast.torch as dr
+except ImportError:
+  dr = None
 import torch.nn.functional as F
 import torchvision
 import torch.nn as nn
@@ -34,6 +40,8 @@ from transformations import *
 from scipy.spatial import cKDTree
 from collections import OrderedDict
 import ruamel.yaml
+from v2d.common.device import get_device, manual_seed_all, autocast, amp_dtype, empty_cache
+from v2d.rasterize.lib.rasterizer import rasterizer_create
 yaml = ruamel.yaml.YAML()
 code_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(code_dir)
@@ -101,7 +109,9 @@ set_logging_format()
 
 
 
-def make_mesh_tensors(mesh, device='cuda', max_tex_size=None):
+def make_mesh_tensors(mesh, device=None, max_tex_size=None):
+  if device is None:
+    device = get_device()
   mesh_tensors = {}
   if isinstance(mesh.visual, trimesh.visual.texture.TextureVisuals):
     img = np.array(mesh.visual.material.image.convert('RGB'))
@@ -130,7 +140,7 @@ def make_mesh_tensors(mesh, device='cuda', max_tex_size=None):
   return mesh_tensors
 
 
-def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, context='cuda', get_normal=False, mesh_tensors=None, mesh=None, projection_mat=None, bbox2d=None, output_size=None, use_light=False, light_color=None, light_dir=np.array([0,0,1]), light_pos=np.array([0,0,0]), w_ambient=0.8, w_diffuse=0.5, extra={}):
+def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, context=None, get_normal=False, mesh_tensors=None, mesh=None, projection_mat=None, bbox2d=None, output_size=None, use_light=False, light_color=None, light_dir=np.array([0,0,1]), light_pos=np.array([0,0,0]), w_ambient=0.8, w_diffuse=0.5, extra={}):
   '''Just plain rendering, not support any gradient
   @K: (3,3) np array
   @ob_in_cams: (N,4,4) torch tensor, openCV camera
@@ -140,14 +150,11 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
   @light_dir: in cam space
   @light_pos: in cam space
   '''
+  # v2d: glctx is a v2d.rasterize Rasterizer (nvdiffrast on CUDA, torch_raster elsewhere); `context` is unused.
   if glctx is None:
-    if context == 'gl':
-      glctx = dr.RasterizeGLContext()
-    elif context=='cuda':
-      glctx = dr.RasterizeCudaContext()
-    else:
-      raise NotImplementedError
+    glctx = rasterizer_create()
     logging.info("created context")
+  device = ob_in_cams.device
 
   if mesh_tensors is None:
     mesh_tensors = make_mesh_tensors(mesh)
@@ -156,10 +163,10 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
   pos_idx = mesh_tensors['faces']
   has_tex = 'tex' in mesh_tensors
 
-  ob_in_glcams = torch.tensor(glcam_in_cvcam, device='cuda', dtype=torch.float)[None]@ob_in_cams
+  ob_in_glcams = torch.tensor(glcam_in_cvcam, device=device, dtype=torch.float)[None]@ob_in_cams
   if projection_mat is None:
     projection_mat = projection_matrix_from_intrinsics(K, height=H, width=W, znear=0.001, zfar=100)
-  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device='cuda', dtype=torch.float)
+  projection_mat = torch.as_tensor(projection_mat.reshape(-1,4,4), device=device, dtype=torch.float)
   mtx = projection_mat@ob_in_glcams
 
   if output_size is None:
@@ -173,26 +180,26 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
     t = H-bbox2d[:,1]
     r = bbox2d[:,2]
     b = H-bbox2d[:,3]
-    tf = torch.eye(4, dtype=torch.float, device='cuda').reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
+    tf = torch.eye(4, dtype=torch.float, device=device).reshape(1,4,4).expand(len(ob_in_cams),4,4).contiguous()
     tf[:,0,0] = W/(r-l)
     tf[:,1,1] = H/(t-b)
     tf[:,3,0] = (W-r-l)/(r-l)
     tf[:,3,1] = (H-t-b)/(t-b)
     pos_clip = pos_clip@tf
-  rast_out, _ = dr.rasterize(glctx, pos_clip, pos_idx, resolution=np.asarray(output_size))
-  xyz_map, _ = dr.interpolate(pts_cam, rast_out, pos_idx)
+  rast_out = glctx.rasterize(pos_clip, pos_idx, resolution=(int(output_size[0]), int(output_size[1])))
+  xyz_map = glctx.interpolate(pts_cam, rast_out, pos_idx)
   depth = xyz_map[...,2]
   if has_tex:
-    texc, _ = dr.interpolate(mesh_tensors['uv'], rast_out, mesh_tensors['uv_idx'])
-    color = dr.texture(mesh_tensors['tex'], texc, filter_mode='linear')
+    texc = glctx.interpolate(mesh_tensors['uv'], rast_out, mesh_tensors['uv_idx'])
+    color = glctx.texture(mesh_tensors['tex'], texc, filter_mode='linear')
   else:
-    color, _ = dr.interpolate(mesh_tensors['vertex_color'], rast_out, pos_idx)
+    color = glctx.interpolate(mesh_tensors['vertex_color'], rast_out, pos_idx)
 
   if use_light:
     get_normal = True
   if get_normal:
     vnormals_cam = transform_dirs(vnormals, ob_in_cams)
-    normal_map, _ = dr.interpolate(vnormals_cam, rast_out, pos_idx)
+    normal_map = glctx.interpolate(vnormals_cam, rast_out, pos_idx)
     normal_map = F.normalize(normal_map, dim=-1)
     normal_map = torch.flip(normal_map, dims=[1])
   else:
@@ -200,19 +207,19 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
 
   if use_light:
     if light_dir is not None:
-      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device='cuda')
+      light_dir_neg = -torch.as_tensor(light_dir, dtype=torch.float, device=device)
     else:
-      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device='cuda').reshape(1,1,3) - pts_cam
+      light_dir_neg = torch.as_tensor(light_pos, dtype=torch.float, device=device).reshape(1,1,3) - pts_cam
     diffuse_intensity = (F.normalize(vnormals_cam, dim=-1) * F.normalize(light_dir_neg, dim=-1)).sum(dim=-1).clip(0, 1)[...,None]
-    diffuse_intensity_map, _ = dr.interpolate(diffuse_intensity, rast_out, pos_idx)  # (N_pose, H, W, 1)
+    diffuse_intensity_map = glctx.interpolate(diffuse_intensity, rast_out, pos_idx)  # (N_pose, H, W, 1)
     if light_color is None:
       light_color = color
     else:
-      light_color = torch.as_tensor(light_color, device='cuda', dtype=torch.float)
+      light_color = torch.as_tensor(light_color, device=device, dtype=torch.float)
     color = color*w_ambient + diffuse_intensity_map*light_color*w_diffuse
 
   color = color.clip(0,1)
-  color = color * torch.clamp(rast_out[..., -1:], 0, 1) # Mask out background using alpha
+  color = color * rast_out.coverage # Mask out background using alpha
   color = torch.flip(color, dims=[1])   # Flip Y coordinates
   depth = torch.flip(depth, dims=[1])
   extra['xyz_map'] = torch.flip(xyz_map, dims=[1])
@@ -223,10 +230,10 @@ def set_seed(random_seed):
   import torch,random
   np.random.seed(random_seed)
   random.seed(random_seed)
-  torch.manual_seed(random_seed)
-  torch.cuda.manual_seed_all(random_seed)
-  torch.backends.cudnn.deterministic = True
-  torch.backends.cudnn.benchmark = False
+  manual_seed_all(random_seed)
+  if get_device().type == 'cuda':
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 def add_err(pred,gt,model_pts,symetry_tfs=np.eye(4)[None]):
@@ -342,7 +349,7 @@ if wp is not None:
     if sum_weight>0 and num_valid>0:
       out[h,w] = sum/sum_weight
 
-  def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
+  def _bilateral_filter_depth_warp(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device='cuda'):
     if isinstance(depth, np.ndarray):
       depth_wp = wp.array(depth, dtype=float, device=device)
     else:
@@ -384,7 +391,7 @@ if wp is not None:
       out[h,w] = d_ori
 
 
-  def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
+  def _erode_depth_warp(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device='cuda'):
     depth_wp = wp.from_torch(torch.as_tensor(depth, dtype=torch.float, device=device))
     out_wp = wp.zeros(depth.shape, dtype=float, device=device)
     wp.launch(kernel=erode_depth_kernel, device=device, dim=[depth.shape[0], depth.shape[1]], inputs=[depth_wp, out_wp, radius, depth_diff_thres, ratio_thres, zfar],)
@@ -393,6 +400,37 @@ if wp is not None:
     if isinstance(depth, np.ndarray):
       depth_out = depth_out.data.cpu().numpy()
     return depth_out
+
+
+
+def _depth_filter_torch(fn, depth, device, **kwargs):
+  """Run a pure-torch depth filter on `device`; numpy in -> numpy out, tensor in -> tensor out."""
+  is_np = isinstance(depth, np.ndarray)
+  out = fn(torch.as_tensor(depth, dtype=torch.float, device=device), **kwargs)
+  return out.data.cpu().numpy() if is_np else out
+
+
+def _use_warp(device):
+  # v2d: Warp has no XPU backend; the torch filters in v2d.foundation_pose.lib.depth_filters cover every other device.
+  return wp is not None and torch.device(device).type == 'cuda'
+
+
+def bilateral_filter_depth(depth, radius=2, zfar=100, sigmaD=2, sigmaR=100000, device=None):
+  if device is None:
+    device = get_device()
+  if _use_warp(device):
+    return _bilateral_filter_depth_warp(depth, radius=radius, zfar=zfar, sigmaD=sigmaD, sigmaR=sigmaR, device=str(device))
+  from v2d.foundation_pose.lib.depth_filters import depth_bilateral_filter
+  return _depth_filter_torch(depth_bilateral_filter, depth, device, radius=radius, zfar=zfar, sigma_d=sigmaD, sigma_r=sigmaR)
+
+
+def erode_depth(depth, radius=2, depth_diff_thres=0.001, ratio_thres=0.8, zfar=100, device=None):
+  if device is None:
+    device = get_device()
+  if _use_warp(device):
+    return _erode_depth_warp(depth, radius=radius, depth_diff_thres=depth_diff_thres, ratio_thres=ratio_thres, zfar=zfar, device=str(device))
+  from v2d.foundation_pose.lib.depth_filters import depth_erode
+  return _depth_filter_torch(depth_erode, depth, device, radius=radius, depth_diff_thres=depth_diff_thres, ratio_thres=ratio_thres, zfar=zfar)
 
 
 
@@ -426,8 +464,8 @@ def depth2xyzmap_batch(depths, Ks, zfar):
   invalid_mask = (depths<0.001) | (depths>zfar)
   H,W = depths.shape[-2:]
   vs,us = torch.meshgrid(torch.arange(0,H),torch.arange(0,W), indexing='ij')
-  vs = vs.reshape(-1).float().cuda()[None].expand(bs,-1)
-  us = us.reshape(-1).float().cuda()[None].expand(bs,-1)
+  vs = vs.reshape(-1).float().to(depths.device)[None].expand(bs,-1)
+  us = us.reshape(-1).float().to(depths.device)[None].expand(bs,-1)
   zs = depths.reshape(bs,-1)
   Ks = Ks[:,None].expand(bs,zs.shape[-1],3,3)
   xs = (us-Ks[...,0,2])*zs/Ks[...,0,0]  #(B,N)
@@ -574,6 +612,15 @@ def compute_mesh_diameter(model_pts=None, mesh=None, n_sample=1000):
   return diameter
 
 
+def set_default_accelerator_tensors():
+  """Make new tensors default to the selected accelerator (CUDA keeps the legacy tensor-type call)."""
+  device = get_device()
+  if device.type == 'cuda':
+    torch.set_default_tensor_type('torch.cuda.FloatTensor')
+  elif device.type != 'cpu':
+    torch.set_default_device(device)
+
+
 def compute_crop_window_tf_batch(pts=None, H=None, W=None, poses=None, K=None, crop_ratio=1.2, out_size=None, rgb=None, uvs=None, method='min_box', mesh_diameter=None):
   '''Project the points and find the cropping transform
   @pts: (N,3)
@@ -598,7 +645,7 @@ def compute_crop_window_tf_batch(pts=None, H=None, W=None, poses=None, K=None, c
     return tf
 
   B = len(poses)
-  torch.set_default_tensor_type('torch.cuda.FloatTensor')
+  set_default_accelerator_tensors()
   if method=='box_3d':
     radius = mesh_diameter*crop_ratio/2
     offsets = torch.tensor([0,0,0,

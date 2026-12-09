@@ -6,17 +6,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from v2d.common.device import get_device
+
 
 class Detector:
     def __init__(
         self,
         name="vitdet",
-        device="cuda",
+        device=None,
         model_size="b",
         test_score_thresh: float = 0.25,
         **kwargs,
     ):
-        self.device = device
+        self.device = device or get_device(module="detectron2")
 
         if name == "vitdet":
             print(f"Loading ViTDet-{model_size.upper()} detector...")

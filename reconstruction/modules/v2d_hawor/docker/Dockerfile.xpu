@@ -1,0 +1,142 @@
+# syntax=docker/dockerfile:1
+# Intel XPU image for HaWoR (built by v2d.docker.backend.build_image on xpu hosts).
+#
+# HaWoR is cloned at a pinned upstream commit, and the XPU device-selection changes are applied
+# from docker/patches/xpu/*.patch (exported from the Intel HaWoR fork in enabling/HaWoR). The
+# DROID-SLAM and lietorch sources come from the Intel-enabled forks, built with the SYCL kernels
+# (same approach as v2d_droid_slam/docker/Dockerfile.xpu). Nothing here needs CUDA.
+#
+# Named build contexts (see v2d.docker.backend.build_image) override the same-named fallback stages:
+#   --build-context droid_slam=<enabling/DROID-SLAM> --build-context lietorch=<enabling/lietorch>
+# pytorch3d is upstream at a pinned commit plus docker/patches/pytorch3d (copied from v2d_sam3d_body).
+ARG BASE_IMAGE=v2d_base:xpu
+
+FROM alpine/git AS droid_slam_clone
+ARG DROID_SLAM_REPO=
+ARG DROID_SLAM_REF=port-to-intel
+RUN if [ -z "$DROID_SLAM_REPO" ]; then \
+        echo "Need the Intel-enabled DROID-SLAM fork: pass --build-context droid_slam=<path> (V2D_DROID_SLAM_SRC / V2D_FORKS_DIR) or --build-arg DROID_SLAM_REPO=<git url>" >&2; exit 1; fi \
+    && git clone --depth 1 -b "$DROID_SLAM_REF" "$DROID_SLAM_REPO" /src
+FROM scratch AS droid_slam
+COPY --from=droid_slam_clone /src /
+
+FROM alpine/git AS lietorch_clone
+ARG LIETORCH_REPO=
+ARG LIETORCH_REF=port-to-intel
+RUN if [ -z "$LIETORCH_REPO" ]; then \
+        echo "Need the Intel-enabled lietorch fork: pass --build-context lietorch=<path> (V2D_LIETORCH_SRC / V2D_FORKS_DIR) or --build-arg LIETORCH_REPO=<git url>" >&2; exit 1; fi \
+    && git clone --depth 1 -b "$LIETORCH_REF" "$LIETORCH_REPO" /src
+FROM scratch AS lietorch
+COPY --from=lietorch_clone /src /
+
+FROM alpine/git AS hawor_clone
+ARG HAWOR_REPO=https://github.com/ThunderVVV/HaWoR.git
+ARG HAWOR_COMMIT=66c7d4108d58a716deccd192cb7645170cdc7bd7
+RUN git clone ${HAWOR_REPO} /src && cd /src && git checkout ${HAWOR_COMMIT} \
+    && git submodule update --init --recursive
+FROM scratch AS hawor_src
+COPY --from=hawor_clone /src /
+
+FROM ${BASE_IMAGE}
+ARG V2D_BACKEND=xpu
+ENV DEBIAN_FRONTEND=noninteractive
+ENV HAWOR_ROOT=/opt/hawor
+ENV PYOPENGL_PLATFORM=egl
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ffmpeg libgl1 libegl1 libglib2.0-0 libgomp1 libxrender1 libsm6 libxext6 libglfw3 \
+    fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+# HaWoR at the pinned commit, with the XPU patch applied (git apply runs in the repo root).
+COPY --from=hawor_src / /opt/hawor
+COPY v2d_hawor/docker/patches/xpu/ /tmp/hawor-patches/
+RUN cd /opt/hawor && for p in /tmp/hawor-patches/*.patch; do git apply --verbose "$p"; done \
+    && rm -rf /tmp/hawor-patches
+
+# Intel DROID-SLAM fork replaces the upstream submodule; lietorch source is built below.
+COPY --from=droid_slam / /opt/hawor/thirdparty/DROID-SLAM
+COPY --from=lietorch / /opt/lietorch
+
+# Upstream pytorch3d at the pin, with the SYCL rasterizer patch series (same series as v2d_sam3d_body).
+ARG PYTORCH3D_COMMIT=75ebeeaea0908c5527e7b1e305fbc7681382db47
+COPY v2d_hawor/docker/patches/pytorch3d/ /tmp/pytorch3d-patches/
+RUN git clone https://github.com/facebookresearch/pytorch3d.git /opt/pytorch3d \
+    && cd /opt/pytorch3d && git checkout ${PYTORCH3D_COMMIT} \
+    && for p in $(ls /tmp/pytorch3d-patches/*.patch | sort); do git apply --verbose "$p"; done \
+    && rm -rf /tmp/pytorch3d-patches
+
+# PIP_CONSTRAINT (from the base image) keeps the XPU torch and the Intel runtime frozen.
+RUN pip install --no-cache-dir \
+    "numpy<2" \
+    Pillow opencv-python-headless tqdm scipy joblib natsort gdown \
+    einops timm yacs omegaconf hydra-core smplx pyrender trimesh \
+    pytorch-lightning==2.2.4 lightning-utilities torchmetrics==1.4.0 \
+    imageio imageio-ffmpeg av "matplotlib<3.9" evo
+
+# requirements.txt minus the CUDA-only packages: the upstream pytorch3d line (its CUDA build is replaced
+# by the SYCL build below), torch-scatter and mmcv (CUDA ops). chumpy's setup.py imports pip, which
+# the isolated build env lacks, so it is installed without build isolation below.
+RUN grep -v -E '^(git\+https://github.com/facebookresearch/pytorch3d|torch-scatter|mmcv|chumpy)' \
+        /opt/hawor/requirements.txt > /tmp/hawor-requirements-xpu.txt \
+    && pip install --no-cache-dir -r /tmp/hawor-requirements-xpu.txt \
+    && rm /tmp/hawor-requirements-xpu.txt \
+    && pip install --no-cache-dir --no-build-isolation "chumpy@git+https://github.com/mattloper/chumpy" \
+    && pip install --no-cache-dir "setuptools<81" \
+    && pip install --no-cache-dir "mmcv-lite==2.2.0"
+
+# oneAPI DPC++ compiler for the SYCL extensions (kept in the image: its runtime is linked).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends wget gpg ca-certificates \
+    && wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi.gpg] https://apt.repos.intel.com/oneapi all main" \
+       > /etc/apt/sources.list.d/oneapi.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp intel-ocloc \
+    && rm -rf /var/lib/apt/lists/*
+
+# droid_backends built from the SYCL kernels in place. setvars.sh puts oneAPI's libsycl on
+# LD_LIBRARY_PATH, which breaks torch's bundled libsycl, so the original path is restored.
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    pip install --no-cache-dir ninja; \
+    cd /opt/hawor/thirdparty/DROID-SLAM && DROID_BACKEND=sycl python setup.py build_ext --inplace \
+    && python -c "import torch, droid_backends"'
+
+# lietorch with the SYCL SE3 ops (lietorch_sycl), built with the same oneAPI environment.
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    LIETORCH_NO_EXT=1 LIETORCH_SYCL=1 pip install --no-cache-dir --no-build-isolation --no-deps /opt/lietorch \
+    && python -c "import torch, lietorch_sycl"'
+
+# pytorch3d with the SYCL rasterizers. FORCE_CUDA=0 selects the SyclExtension branch in setup.py;
+# --no-deps keeps the XPU torch from being replaced. iopath is needed by pytorch3d's package imports.
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    pip install --no-cache-dir iopath \
+    && FORCE_CUDA=0 MAX_JOBS=8 pip install --no-cache-dir --no-build-isolation --no-deps /opt/pytorch3d \
+    && python -c "import pytorch3d, pytorch3d.renderer; from pytorch3d import _C; print('pytorch3d', pytorch3d.__version__)"'
+
+# Metric3D decoders hard-code device="cuda" in torch.linspace calls, which fails on XPU builds
+# ("Torch not compiled with CUDA enabled"). Select the device from HAWOR_DEVICE (default cuda).
+RUN D=/opt/hawor/thirdparty/Metric3D/mono/model/decode_heads && \
+    for f in RAFTDepthNormalDPTDecoder5.py HourGlassDecoder.py; do \
+        sed -i -e 's/device="cuda"/device=os.environ.get("HAWOR_DEVICE", "cuda")/' \
+               -e "s/device='cuda'/device=os.environ.get(\"HAWOR_DEVICE\", \"cuda\")/" \
+               -e '1i import os' "$D/$f"; \
+    done \
+    && grep -q 'HAWOR_DEVICE' "$D/RAFTDepthNormalDPTDecoder5.py" \
+    && grep -q 'HAWOR_DEVICE' "$D/HourGlassDecoder.py"
+
+RUN chmod -R a+w /opt/hawor
+ENV PYTHONPATH=/opt/hawor:/opt/hawor/thirdparty/DROID-SLAM:/opt/hawor/thirdparty/DROID-SLAM/droid_slam
+
+COPY . /workspace
+RUN pip install -e /workspace/v2d_hawor/lib
+
+# Build-time checks are import-only (no GPU on the build host); XPU builds must keep the XPU torch.
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__" \
+    && python -c "import pytorch3d, pytorch3d.renderer, pytorch3d.transforms" \
+    && python -c "import lietorch, droid_backends; import demo; print('hawor import OK')"

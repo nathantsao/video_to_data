@@ -8,6 +8,10 @@ import torch.hub
 torch.hub._validate_not_a_forked_repo = lambda *args, **kwargs: None
 
 from v2d.common.datatypes import Transform3d, CameraIntrinsics, DepthImage
+from v2d.common.device import get_device
+# Must run before sam3d_objects is imported (spconv shim, ATTN_BACKEND). No-op on CUDA.
+from v2d.sam3d.lib import _xpu_compat
+_BACKEND = _xpu_compat.prepare_backend()
 from v2d.sam3d.lib.inference_pipeline_modified import InferencePipelinePointMap, camera_to_pytorch3d_camera
 import os
 import argparse
@@ -18,6 +22,8 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from scipy.spatial.transform import Rotation
 from v2d.sam3d.lib.glb_export import export_mesh as _export_mesh
+
+_xpu_compat.finalize_backend(_BACKEND)
 
 _pipeline = None
 
@@ -73,6 +79,9 @@ def _get_pipeline(weights_dir: str):
         config = OmegaConf.load(config_file)
         config.rendering_engine = "pytorch3d"
         config.compile_model = False
+        if _xpu_compat.is_non_cuda(_BACKEND):
+            # Public device argument of the pipeline; the CUDA config is left untouched.
+            config.device = str(get_device(module=_xpu_compat.STAGE))
         config.workspace_dir = os.path.dirname(config_file)
         config._target_ = "v2d.sam3d.lib.inference_pipeline_modified.InferencePipelinePointMap"
 
@@ -143,13 +152,14 @@ def _to_opencv_transform(rotation_wxyz: list, translation: list, scale: list) ->
     )
 
 
-def _depth_to_pointmap(depth: np.ndarray, intrinsics: CameraIntrinsics, mask: np.ndarray = None, device: str = "cuda") -> torch.Tensor:
+def _depth_to_pointmap(depth: np.ndarray, intrinsics: CameraIntrinsics, mask: np.ndarray = None, device=None) -> torch.Tensor:
     """Unproject depth + intrinsics to a (H, W, 3) pointmap in PyTorch3D camera space.
 
     mask: optional bool array (H, W); background pixels (mask=False) are set to NaN
     so SAM3D's pose decoder only sees object-region depth.
     """
     from pytorch3d.transforms import Transform3d as P3DTransform3d
+    device = get_device(module=_xpu_compat.STAGE) if device is None else device
     H, W = depth.shape
     grid_u, grid_v = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
     z = depth.astype(np.float32)
@@ -169,9 +179,10 @@ def _depth_to_pointmap(depth: np.ndarray, intrinsics: CameraIntrinsics, mask: np
     return transform.transform_points(points_t)  # (H, W, 3) PyTorch3D space
 
 
-def _moge_pointmap_to_pytorch3d(points: np.ndarray, device: str = "cuda") -> torch.Tensor:
+def _moge_pointmap_to_pytorch3d(points: np.ndarray, device=None) -> torch.Tensor:
     """Convert a MoGe points .npy (H, W, 3) in OpenCV camera space to PyTorch3D space."""
     from pytorch3d.transforms import Transform3d as P3DTransform3d
+    device = get_device(module=_xpu_compat.STAGE) if device is None else device
     points_t = torch.from_numpy(points.astype(np.float32)).to(device)
     transform = (
         P3DTransform3d()
@@ -202,6 +213,11 @@ def image_to_mesh(image_path: str, mask_path: str, mesh_path: str, transform_pat
                  pointmap_path: str = None,
                  pointmap_intrinsics_path: str = None):
     """Process an image with mask to generate 3D mesh and save outputs to files."""
+    with_mesh_postprocess, with_texture_baking, with_layout_postprocess, use_vertex_color = (
+        _xpu_compat.drop_unsupported_options(
+            _BACKEND, with_mesh_postprocess, with_texture_baking, with_layout_postprocess, use_vertex_color
+        )
+    )
     image = Image.open(image_path)
     mask = Image.open(mask_path)
     image_array = np.asarray(image)

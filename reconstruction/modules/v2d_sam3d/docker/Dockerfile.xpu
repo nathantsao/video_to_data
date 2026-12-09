@@ -1,0 +1,86 @@
+# Intel XPU image for v2d_sam3d (torch 2.15.0+xpu from v2d_base:xpu).
+#
+# Differs from the CUDA Dockerfile in what it deliberately does NOT build:
+#   kaolin       - only `check_tensor` is used (FlexiCubes); the xpu patch inlines it.
+#   nvdiffrast   - only used by texture baking (rendering_engine="nvdiffrast"); the pipeline is
+#                  configured with rendering_engine="pytorch3d" which needs no rasterizer.
+#   cumm/spconv  - replaced by the pure-torch shim in v2d.sam3d.lib._xpu_spconv.
+#   flash-attn   - replaced by ATTN_BACKEND=sdpa plus the padded varlen SDPA in
+#                  v2d.sam3d.lib._xpu_attention (upstream masked_sdpa builds an O(N^2) mask).
+#   libEGL_nvidia- Mesa EGL comes from the base image.
+# pytorch3d is built with the Intel SYCL rasterizer (pytorch3d-0000-xpu-sycl.patch, from the
+# enabling/pytorch3d fork) via oneAPI icpx, so `rasterize_meshes` runs on XPU. Texture baking and
+# mesh/layout postprocessing are still disabled on non-CUDA backends (see _xpu_compat.drop_unsupported_options);
+# v2d.rasterize is not installed in this image yet.
+ARG BASE_IMAGE=v2d_base:xpu
+FROM ${BASE_IMAGE}
+ARG V2D_BACKEND=xpu
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ninja-build \
+    libgles2 libxrender1 libxext6 libsm6 libx11-6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Build tooling for --no-build-isolation installs (they must see the XPU torch).
+RUN pip install setuptools wheel ninja packaging "Pillow<13" iopath
+
+# icpx for the pytorch3d SYCL build. Build-stage only; the runtime set in v2d_base:xpu is untouched.
+RUN wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" > /etc/apt/sources.list.d/oneAPI.list && \
+    apt-get update && apt-get install -y --no-install-recommends intel-oneapi-compiler-dpcpp-cpp intel-ocloc && \
+    rm -rf /var/lib/apt/lists/*
+
+# pytorch3d at the commit sam-3d-objects pins (requirements.p3d.txt), plus the XPU/SYCL patch series
+# (pytorch3d-0000-xpu-sycl.patch, from the enabling/pytorch3d fork at 343f8f6c) and the C++20 patch.
+# FORCE_CUDA=0 + no CUDA_HOME; XPU torch selects SyclExtension in setup.py. Never let pip replace XPU torch.
+ARG PYTORCH3D_COMMIT=75ebeeaea0908c5527e7b1e305fbc7681382db47
+COPY v2d_sam3d/docker/patches/xpu/pytorch3d-*.patch /tmp/pytorch3d_patches/
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    git clone https://github.com/facebookresearch/pytorch3d.git /tmp/pytorch3d && \
+    cd /tmp/pytorch3d && git checkout ${PYTORCH3D_COMMIT} && \
+    for p in /tmp/pytorch3d_patches/*.patch; do git apply --verbose "$p"; done && \
+    FORCE_CUDA=0 MAX_JOBS=8 pip install --no-build-isolation /tmp/pytorch3d && \
+    cd / && rm -rf /tmp/pytorch3d /tmp/pytorch3d_patches'
+
+# gsplat is imported (not executed) by the sam3d renderers. Skip its CUDA build.
+RUN BUILD_NO_CUDA=1 pip install --no-build-isolation gsplat
+
+RUN pip install git+https://github.com/microsoft/MoGe.git@a8c37341bc0325ca99b9d57981cc3bb2bd3e255b#egg=moge
+
+# sam-3d-objects at a pinned commit plus the xpu patch (hard-coded "cuda" device sites).
+ARG SAM3D_OBJECTS_COMMIT=f91db411c50efee93d8db7aeb323885650f6f722
+COPY v2d_sam3d/docker/patches/xpu/sam3d-objects-*.patch /tmp/sam3d_patches/
+RUN git clone https://github.com/facebookresearch/sam-3d-objects.git /tmp/sam-3d-objects && \
+    cd /tmp/sam-3d-objects && git checkout ${SAM3D_OBJECTS_COMMIT} && \
+    for p in /tmp/sam3d_patches/*.patch; do git apply --verbose "$p"; done && \
+    pip install /tmp/sam-3d-objects --no-deps && \
+    cd / && rm -rf /tmp/sam-3d-objects /tmp/sam3d_patches
+
+# networkx is required for trimesh to honor GLB scene-graph node transforms.
+RUN pip install loguru timm open3d astor easydict networkx
+RUN pip install lightning optree==0.14.1
+RUN pip install xatlas pyvista pymeshfix igraph imageio plyfile safetensors einops seaborn
+
+# pyrender + its X11 client-lib import deps; rendering goes through Mesa EGL on XPU.
+RUN pip install "pyrender==0.1.45" "pyglet==2.1.15"
+ENV PYOPENGL_PLATFORM=egl
+RUN python -c "import networkx, pyrender; print('sam3d_egl_imports=pass')"
+
+COPY . /workspace
+RUN pip install -e /workspace/v2d_common -e /workspace/v2d_sam3d/lib
+
+# SAM3D weights are not baked at build time (see v2d.sam3d.docker.run_download_weights).
+ENV HYDRA_FULL_ERROR=1
+ENV LIDRA_SKIP_INIT=1
+# sdpa everywhere: flash-attn / xformers do not exist for XPU. Both sparse and dense attention
+# read these at import time of sam3d_objects.
+ENV ATTN_BACKEND=sdpa
+ENV SPARSE_ATTN_BACKEND=sdpa
+
+# Import-only build-time checks (the build host has no GPU); XPU torch must survive every pip step.
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__" && \
+    python -c "import pytorch3d, pytorch3d.renderer, pytorch3d.transforms; from pytorch3d import _C; print('pytorch3d', pytorch3d.__version__)" && \
+    python -c "import gsplat; print('gsplat', gsplat.__version__)"

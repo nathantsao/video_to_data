@@ -21,6 +21,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from v2d.common.device import get_device
+
 from .gaussians import axis_angle_to_quat, quat_to_rotmat
 from .io import HandPoseTrack, ObjectPoseTrack
 
@@ -183,10 +185,11 @@ class HandPoseField(nn.Module):
         self,
         track: HandPoseTrack,
         mano_assets_root: str,
-        device: str | torch.device = "cuda",
+        device: str | torch.device | None = None,
         learn_hand_scale: bool = False,
     ) -> None:
         super().__init__()
+        device = get_device() if device is None else device
         # Lazy import so non-hand pipelines don't pay for manotorch.
         from manotorch.manolayer import ManoLayer
 

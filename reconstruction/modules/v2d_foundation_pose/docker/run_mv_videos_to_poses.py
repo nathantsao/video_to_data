@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from v2d.docker.container import run_in_container
-from v2d.foundation_pose.docker._config import DEV_PRESERVE_VOLUMES, IMAGE_NAME, MODULES_DIR
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, DEV_PRESERVE_VOLUMES, backend_resolve, IMAGE_NAME, MODULES_DIR
 
 _LIB_CONFIG = Path(__file__).parent.parent / "lib" / "mv_videos_to_poses.yaml"
 
@@ -16,7 +16,7 @@ def run_mv_videos_to_poses(
     mesh_path: str,
     weights_dir: str,
     output_dir: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     symmetry_path: str | None = None,
     config_path: str = str(_LIB_CONFIG),
     debug: int = -1,
@@ -49,7 +49,7 @@ def run_mv_videos_to_poses(
             "frame_start": frame_start,
             "frame_end_exclusive": frame_end_exclusive,
             "clamp_frame_end_exclusive": clamp_frame_end_exclusive,
-            "backend": backend,
+            "backend": backend_resolve(backend),
             "debug": debug if debug >= 0 else None,
         },
         dev=dev,
@@ -76,8 +76,8 @@ if __name__ == "__main__":
                         help="Optional BOP-style symmetry JSON; defaults to <mesh_dir>/output_symmetry.json if present")
     parser.add_argument("--weights_dir", type=str, required=True, help="Directory containing FoundationPose weights")
     parser.add_argument(
-        "--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"),
-        default="nvidia_tensorrt",
+        "--backend", choices=BACKEND_CHOICES,
+        default=None,
     )
     parser.add_argument("--output_dir", type=str, required=True, help="Directory for output poses")
     parser.add_argument("--config_path", type=str, default=str(_LIB_CONFIG), help="Path to config YAML")

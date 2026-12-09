@@ -54,6 +54,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from v2d.common.datatypes import Transform3d
+from v2d.common.device import get_device
 
 from .background import (
     BackgroundGaussians,
@@ -86,6 +87,7 @@ from .losses import (
     temporal_smoothness,
 )
 from .pose_fields import HandPoseField, ObjectPoseField, _quat_to_axis_angle
+from .raster import cap_train_resolution_scale, warn_gaussian_count
 
 
 @dataclass
@@ -156,7 +158,8 @@ class SimpleFrameCache:
             self.obj_mask = self.obj_mask.pin_memory()
             self.hand_masks = [m.pin_memory() for m in self.hand_masks]
             self.valid_mask = self.valid_mask.pin_memory()
-        except RuntimeError:
+        except (RuntimeError, NotImplementedError):
+            # No pinned-memory allocator for this backend (e.g. CPU-only torch): keep pageable memory.
             pass
 
     def union_mask(self, t: int, device: torch.device | str) -> torch.Tensor:
@@ -577,13 +580,7 @@ def _render_2dgs_features(
     colors: torch.Tensor | None = None,
     clamp_colors: bool = True,
 ) -> torch.Tensor:
-    try:
-        from gsplat.rendering import rasterization_2dgs
-    except ImportError as exc:
-        raise RuntimeError(
-            "refine_simple.py requires gsplat.rendering.rasterization_2dgs. "
-            "Install/run in the gsplat refinement Docker image with gsplat>=1.4."
-        ) from exc
+    from .raster import rasterization_2dgs
 
     device = frame.means.device
     render_colors = frame.colors if colors is None else colors
@@ -1214,7 +1211,7 @@ def refine_simple(
     debug_frame_idx: int | None = None,
     fps: float = 30.0,
     seed: int = 0,
-    device: str = "cuda",
+    device: str | None = None,       # None = v2d.common.device.get_device()
 ) -> None:
     if (left_hand_pose_dir or right_hand_pose_dir) and mano_assets_root is None:
         raise ValueError("mano_assets_root is required when refining hand tracks")
@@ -1236,9 +1233,10 @@ def refine_simple(
         raise ValueError("vertex_smoothness_scale must be > 0 when w_vertex_smoothness is nonzero")
 
     torch.manual_seed(seed)
-    device_t = torch.device(device)
+    device_t = torch.device(device) if device is not None else get_device()
 
     K, width, height = load_intrinsics(intrinsics_path, str(device_t))
+    train_resolution_scale = cap_train_resolution_scale(width, height, train_resolution_scale)
     if train_resolution_scale != 1.0:
         s = float(train_resolution_scale)
         K = K.clone()
@@ -1282,6 +1280,7 @@ def refine_simple(
 
     obj_pose_field = ObjectPoseField(object_track).to(device_t)
     obj_verts, obj_colors, obj_faces = load_object_mesh(object_mesh_path, str(device_t))
+    warn_gaussian_count(int(obj_faces.shape[0]), "object (face anchors)")
     obj_gaussians = init_object_face_gaussians_from_mesh(
         obj_verts, obj_faces, obj_colors,
         normal_thin_factor=face_normal_thin_factor_obj,
@@ -1882,7 +1881,8 @@ def parse_args() -> argparse.Namespace:
                    help="Frame index to use for intermediate progress visualizations.")
     p.add_argument("--fps", type=float, default=30.0)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default=None,
+                   help="Torch device (default: V2D_DEVICE / xpu > cuda > cpu via v2d.common.device).")
     return p.parse_args()
 
 

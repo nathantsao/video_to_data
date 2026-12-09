@@ -1,0 +1,61 @@
+# Intel XPU image for v2d_hamer (torch from v2d_base:xpu).
+#
+# Differs from the generic Dockerfile:
+#   hamer - pinned checkout with the docker/patches/xpu series applied: the checkpoint is
+#           mapped to CPU on load instead of being restored onto the CUDA device it was saved from.
+#   torch - XPU torch from the base image; asserted at build time.
+ARG BASE_IMAGE=v2d_base:xpu
+FROM ${BASE_IMAGE}
+ARG V2D_BACKEND=xpu
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYOPENGL_PLATFORM=egl
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git wget ffmpeg \
+    libgl1 libegl1 libglib2.0-0 libxrender1 libsm6 libxext6 libglfw3 \
+    fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+# Vendor HaMeR at a pinned commit with the XPU patch series applied in order.
+ARG HAMER_REPO=https://github.com/geopavlakos/hamer.git
+ARG HAMER_COMMIT=3a01849f4148352e9260b69bf28b65d1671a4905
+COPY v2d_hamer/docker/patches/xpu/*.patch /tmp/hamer_patches/
+RUN git clone --recursive ${HAMER_REPO} /opt/hamer && \
+    cd /opt/hamer && git checkout ${HAMER_COMMIT} && \
+    git submodule update --init --recursive && \
+    for p in $(ls /tmp/hamer_patches/*.patch | sort); do git apply --verbose "$p"; done && \
+    rm -rf /tmp/hamer_patches
+
+RUN pip install --no-cache-dir \
+    "numpy<2" \
+    Pillow opencv-python tqdm \
+    pyrender trimesh \
+    smplx \
+    yacs hydra-core omegaconf \
+    pytorch-lightning \
+    timm einops \
+    webdataset braceexpand dill av joblib loguru \
+    scikit-image
+
+# manotorch and chumpy aren't on PyPI for Python 3.11 — pull from git.
+# chumpy's setup.py imports pip, which is missing from pip's isolated build env on the venv-based
+# XPU base image, so build it without isolation (setuptools/wheel installed explicitly).
+RUN pip install --no-cache-dir setuptools wheel && \
+    pip install --no-cache-dir --no-build-isolation git+https://github.com/mattloper/chumpy.git && \
+    pip install --no-cache-dir git+https://github.com/lixiny/manotorch.git
+
+# Install HaMeR (skip its detector deps — we drive crops from SAM2 masks).
+RUN pip install --no-deps -e /opt/hamer
+
+ENV PYTHONPATH=/opt/hamer
+
+COPY . /workspace
+RUN pip install -e /workspace/v2d_common \
+    -e /workspace/v2d_hamer/lib
+
+# Sanity-check imports at build time so a broken install fails the build.
+RUN python -c "from hamer.models import load_hamer; from hamer.datasets.utils import generate_image_patch_cv2; print('hamer imports OK')"
+
+# XPU builds must keep the XPU torch from the base image (PIP_CONSTRAINT guards the resolver).
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__"

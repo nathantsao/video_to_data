@@ -121,7 +121,7 @@ class BatchPoseData:
         for k in self.__dict__:
             if self.__dict__[k] is not None:
               try:
-                self.__dict__[k] = self.__dict__[k].cuda()
+                self.__dict__[k] = self.__dict__[k].to(get_device())
               except:
                 pass
         return self

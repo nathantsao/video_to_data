@@ -17,14 +17,39 @@ Both return a list of dicts in our unified per-detection schema (see
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+import contextlib
+from typing import Iterator, List, Optional, Sequence
 
 import numpy as np
 import torch
 
 from v2d.common.datatypes import BoundingBox
+from v2d.common.device import get_device
 
 _PIPE = None
+
+
+@contextlib.contextmanager
+def trusted_checkpoint_loading() -> Iterator[None]:
+    """Default ``torch.load(weights_only=...)`` to False while loading WiLoR checkpoints.
+
+    torch >= 2.6 defaults to ``weights_only=True``, which rejects the pickled
+    ultralytics ``PoseModel`` in ``detector.pt`` (loaded inside ultralytics 8.1.34).
+    The checkpoints come from the pinned ``warmshao/WiLoR-mini`` HF repo. The
+    override is scoped to pipeline construction and is a no-op on torch 2.5.
+    """
+    original = torch.load
+
+    def _load(*args, **kwargs):
+        if kwargs.get("weights_only") is None:
+            kwargs["weights_only"] = False
+        return original(*args, **kwargs)
+
+    torch.load = _load
+    try:
+        yield
+    finally:
+        torch.load = original
 
 
 def get_pipeline(weights_dir: str, dtype: torch.dtype = torch.float16):
@@ -42,10 +67,11 @@ def get_pipeline(weights_dir: str, dtype: torch.dtype = torch.float16):
             WiLorHandPose3dEstimationPipeline,
         )
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        _PIPE = WiLorHandPose3dEstimationPipeline(
-            device=device, dtype=dtype, wilor_pretrained_dir=weights_dir,
-        )
+        device = get_device()
+        with trusted_checkpoint_loading():
+            _PIPE = WiLorHandPose3dEstimationPipeline(
+                device=device, dtype=dtype, wilor_pretrained_dir=weights_dir,
+            )
     return _PIPE
 
 

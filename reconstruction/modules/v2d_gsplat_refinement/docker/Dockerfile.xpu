@@ -1,0 +1,72 @@
+# Intel XPU image for v2d_gsplat_refinement (built by v2d.docker.backend.build_image on xpu hosts).
+#
+# gsplat comes from the Intel fork (isl-org/gsplat, branch sycl_code_integration), pinned to
+# GSPLAT_REF. Its dense 3DGS/2DGS kernels are built from SYCL sources with the oneAPI DPC++ compiler.
+# Local changes are applied on top of the pinned clone from docker/patches/gsplat.
+ARG BASE_IMAGE=v2d_oneapi:xpu
+ARG GSPLAT_REPO=https://github.com/isl-org/gsplat
+ARG GSPLAT_REF=760d963d673ccad71f53b06444a5322447e63cce
+
+FROM alpine/git AS gsplat_clone
+ARG GSPLAT_REPO
+ARG GSPLAT_REF
+COPY v2d_gsplat_refinement/docker/patches/gsplat/ /tmp/patches/
+# A commit cannot be used with `clone --depth 1 -b`, so clone and check out the pinned commit.
+RUN git clone --no-checkout "$GSPLAT_REPO" /src \
+    && git -C /src checkout "$GSPLAT_REF" \
+    && git -C /src apply /tmp/patches/*.patch
+
+FROM scratch AS gsplat
+COPY --from=gsplat_clone /src /
+
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libxrender1 libsm6 libxext6 libglm-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# PIP_CONSTRAINT (set in the base image) keeps torch/torchvision and the Intel runtime frozen.
+RUN pip install --no-cache-dir \
+    "numpy<2" \
+    "Pillow<13" opencv-python tqdm \
+    trimesh \
+    imageio imageio-ffmpeg \
+    scipy \
+    roma
+
+# manotorch (and chumpy, its transitive runtime dep) aren't on PyPI for 3.11.
+# chumpy's setup.py imports pip, which is missing from pip's isolated build env on the venv-based
+# XPU base image, so build it without isolation.
+RUN pip install --no-cache-dir setuptools wheel && \
+    pip install --no-cache-dir --no-build-isolation git+https://github.com/mattloper/chumpy.git && \
+    pip install --no-cache-dir git+https://github.com/lixiny/manotorch.git
+
+# gsplat (Intel fork) with its SYCL backend. The SYCL extension is built here because there is no
+# GPU at build time, so BUILD_SYCL=1 must be explicit. setvars.sh puts oneAPI's libsycl on
+# LD_LIBRARY_PATH, which shadows torch's bundled libsycl, so the original value is restored before
+# Python runs. --no-deps keeps pip away from torch; the runtime deps are installed by hand.
+COPY --from=gsplat / /opt/gsplat
+# The oneAPI DPC++ compiler (pinned to 2026.1, matching torch's intel-sycl-rt) comes from the base (v2d_oneapi:xpu).
+# The fork's glm submodule is not checked out in the build clone; use the system GLM headers.
+RUN mkdir -p /opt/gsplat/gsplat/cuda/csrc/third_party/glm && ln -sfn /usr/include/glm /opt/gsplat/gsplat/cuda/csrc/third_party/glm/glm
+
+RUN bash -c 'set -eo pipefail; ORIG_LD=$LD_LIBRARY_PATH; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+    if [ -n "$ORIG_LD" ]; then export LD_LIBRARY_PATH=$ORIG_LD; else unset LD_LIBRARY_PATH; fi; \
+    pip install --no-cache-dir cmake ninja pybind11 packaging jaxtyping "rich>=12" && \
+    cd /opt/gsplat && BUILD_SYCL=1 BUILD_NO_CUDA=1 pip install --no-cache-dir --no-build-isolation --no-deps . && \
+    cd / && python -c "import torch, gsplat; from gsplat.sycl._backend import _C; print(\"gsplat backend:\", gsplat.BACKEND)"'
+
+RUN pip install --no-cache-dir rtree
+
+COPY . /workspace
+RUN pip install -e /workspace/v2d_common \
+    -e /workspace/v2d_gsplat_refinement/lib
+
+# Sanity-check imports at build time; XPU builds must keep the XPU torch from the base image.
+RUN python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__" && \
+    python -c "import gsplat; \
+               from manotorch.manolayer import ManoLayer; \
+               from v2d.gsplat_refinement.lib import refine, raster; \
+               print('gsplat_refinement imports OK (gsplat SYCL backend)')"

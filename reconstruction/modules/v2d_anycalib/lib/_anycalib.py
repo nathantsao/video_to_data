@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from v2d.common.datatypes import CameraDistortion, CameraIntrinsics
+from v2d.common.device import get_device
 
 
 # AnyCalib cam_id → (CameraDistortion.model, distortion-coeff count).
@@ -49,19 +50,19 @@ def _get_model(weights_path: str, model_id: str = "anycalib_gen"):
 
     from anycalib import AnyCalib  # imported after TORCH_HOME is set
     print(f"Loading AnyCalib '{model_id}' (TORCH_HOME={weights_path})")
-    model = AnyCalib(model_id=model_id).to("cuda").eval()
+    model = AnyCalib(model_id=model_id).to(get_device()).eval()
     _model_cache[cache_key] = model
     return model
 
 
 def _to_input_tensor(image: np.ndarray) -> torch.Tensor:
-    """Convert HWC uint8 RGB image to NCHW float32 tensor in [0, 1] on CUDA."""
+    """Convert HWC uint8 RGB image to NCHW float32 tensor in [0, 1] on the active device."""
     if image.dtype != np.uint8:
         raise TypeError(f"Expected uint8 image, got {image.dtype}")
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError(f"Expected HWC RGB image, got shape {image.shape}")
     t = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
-    return t.unsqueeze(0).to("cuda")
+    return t.unsqueeze(0).to(get_device())
 
 
 def cam_id_distortion_spec(cam_id: str) -> tuple[str, int]:

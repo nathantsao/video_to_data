@@ -139,7 +139,7 @@ v2d_<module>/
 │   ├── pyproject.toml # Heavy deps: torch, onnx, model-specific packages
 │   └── *.py           # Inference logic, invoked via python -m v2d.<module>.lib.*
 ├── docker/
-│   ├── Dockerfile     # pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel base
+│   ├── Dockerfile     # pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel base (ARG BASE_IMAGE for XPU)
 │   ├── build.py       # Builds image named v2d_<module>
 │   ├── pyproject.toml # No dependencies; pure orchestration package
 │   └── run_*.py       # Each exposes run_*() + CLI via __main__
@@ -151,7 +151,7 @@ v2d_<module>/
 All `run_*.py` files follow the same pattern:
 1. Resolve all paths to absolute
 2. `os.makedirs(output_dir, exist_ok=True)`
-3. Build `docker run --rm --gpus all --user $(uid):$(gid)` with volume mounts mapping host dirs → `/data/*` inside container
+3. Build `docker run --rm <accelerator flags> --user $(uid):$(gid)` with volume mounts mapping host dirs → `/data/*` inside container. Accelerator flags (`--runtime=nvidia --gpus all` for CUDA, `--device /dev/dri ...` for XPU) come from `v2d.docker.backend`; use `run_in_container(..., gpus=True)` or `docker_accelerator_args(IMAGE_NAME)` for hand-built commands, never a literal `--gpus all`
 4. Pass `dev=True` to additionally mount `/workspace` (the `modules/` dir) for live development
 5. `subprocess.run(cmd, check=True)`
 
@@ -256,9 +256,12 @@ Multi-camera programs live in `lib/` as `mv_*.py` files. Each has a same-named `
 - Simple: `mv_track_bboxes.py` — logic lives in `*_from_config`, iterates over cameras and calls `track_bboxes` per camera
 - Complex: `mv_preprocess.py` — `*_from_config` resolves templates into dicts, calls `mv_preprocess()` which has a full expanded signature
 
-### CUDA Targets
+### Accelerator Targets (CUDA and Intel XPU)
 
-Dockerfiles build native extensions for `TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0"` (Ampere and Hopper). Modules with native CUDA extensions (pybind11/nvdiffrast/pytorch3d/kaolin): `v2d_sam3d`, `v2d_sam3d_body`, `v2d_foundation_pose`.
+Backend selection: `V2D_DEVICE=xpu|cuda|cpu|auto` (default `auto`: CUDA if an NVIDIA driver is present, else an Intel GPU render node, else cpu), per-stage override `V2D_DEVICE_<MODULE>` (e.g. `V2D_DEVICE_SAM3D=cpu`), `V2D_DEVICE_INDEX` (→ `ZE_AFFINITY_MASK` / `CUDA_VISIBLE_DEVICES`). `run_ego_reconstruction.py` exposes `--device` / `--device_index`.
+- **Host** (no torch): `v2d.docker.backend` maps the backend to docker flags, container env, mounts, the image tag (`v2d_<module>:xpu` on XPU hosts; CUDA tags are unchanged) and the build (`build_image`).
+- **Lib** (in containers): all device code goes through `v2d.common.device` (`get_device()`, `autocast()`, `empty_cache()`, ...). Never write a literal `"cuda"`, `.cuda()`, `torch.cuda.*` or `autocast(device_type="cuda")` in ported lib code (`v2d_common/tests/test_no_hardcoded_cuda.py` enforces this for ported modules).
+- **Images**: CUDA Dockerfiles build native extensions for `TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0"` (Ampere and Hopper) on `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel`. XPU images are built `FROM v2d_base:xpu` (torch 2.15.0+xpu, `python -m v2d.docker.build_base`). Pure-PyTorch modules share one Dockerfile via `ARG BASE_IMAGE` / `ARG V2D_BACKEND`; modules with CUDA extensions (`v2d_sam3d`, `v2d_sam3d_body`, `v2d_foundation_pose`, `v2d_gsplat_refinement`, `v2d_droid_slam`, `v2d_hawor`) add a `Dockerfile.xpu`. See `docs/xpu.md`.
 
 ### Active Refactor (branch: `jwelsh/refactor-shared-packages`)
 

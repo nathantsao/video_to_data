@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from v2d.docker.container import run_in_container
-from v2d.foundation_pose.docker._config import DEV_PRESERVE_VOLUMES, IMAGE_NAME, MODULES_DIR
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, DEV_PRESERVE_VOLUMES, backend_resolve, IMAGE_NAME, MODULES_DIR
 
 
 def run_ekf_smoothing(
@@ -11,7 +11,7 @@ def run_ekf_smoothing(
     intrinsics_path: str,
     weights_dir: str,
     output_dir: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     masks_folder: str = None,
     process_noise_xy: float = 0.005,
     process_noise_z: float = 0.005,
@@ -38,7 +38,7 @@ def run_ekf_smoothing(
         inputs=inputs,
         outputs={"output_dir": output_dir},
         extra_args={
-            "backend":              backend,
+            "backend":              backend_resolve(backend),
             "process_noise_xy":     process_noise_xy,
             "process_noise_z":      process_noise_z,
             "process_noise_r":      process_noise_r,
@@ -63,7 +63,7 @@ if __name__ == "__main__":
     parser.add_argument("--mesh_path",             required=True)
     parser.add_argument("--intrinsics_path",       required=True)
     parser.add_argument("--weights_dir",           required=True)
-    parser.add_argument("--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"), default="nvidia_tensorrt")
+    parser.add_argument("--backend", choices=BACKEND_CHOICES, default=None)
     parser.add_argument("--output_dir",            required=True)
     parser.add_argument("--masks_folder",          default=None)
     parser.add_argument("--process_noise_xy",      type=float, default=0.005)

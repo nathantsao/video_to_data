@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
-GPU-batched mesh overlay renderer using nvdiffrast.
+Accelerator-batched mesh overlay renderer (nvdiffrast on CUDA, torch_raster elsewhere).
 
 Renders a mesh at every pose in poses_dir and composites over the matching
 background frames from frames_dir.  All poses in a batch are rasterised in a
-single nvdiffrast call, so throughput scales with GPU parallelism rather than
+single rasterizer call, so throughput scales with accelerator parallelism rather than
 frame count.
 
 Supports both UV-textured meshes and vertex-coloured meshes (detected
@@ -17,12 +17,13 @@ import os
 
 import cv2
 import numpy as np
-import nvdiffrast.torch as dr
 import torch
 
 from v2d.common.datatypes import CameraIntrinsics, Transform3d
+from v2d.common.device import get_device
 from v2d.foundation_pose.lib.fp_utils import nvdiffrast_render, make_mesh_tensors
 from v2d.mesh.lib.mesh import Mesh
+from v2d.rasterize.lib.rasterizer import rasterizer_create
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ def run_render_poses(
     use_light: bool = True,
 ) -> None:
     """
-    Render mesh overlays for every pose in poses_dir using nvdiffrast (GPU-batched).
+    Render mesh overlays for every pose in poses_dir through the v2d rasterizer (batched).
 
     Args:
         mesh_path:      Mesh to render (GLB, OBJ, etc.).
@@ -68,7 +69,7 @@ def run_render_poses(
     frame_indices = [int(os.path.splitext(f)[0]) for f in pose_files]
     logger.info(f"Rendering {len(pose_files)} frames (batch_size={batch_size})")
 
-    glctx = dr.RasterizeCudaContext()
+    glctx = rasterizer_create()
     os.makedirs(output_dir, exist_ok=True)
 
     for chunk_start in range(0, len(pose_files), batch_size):
@@ -79,7 +80,7 @@ def run_render_poses(
         ob_in_cams = torch.stack([
             torch.as_tensor(
                 Transform3d.load(os.path.join(poses_dir, f)).to_matrix(),
-                device='cuda', dtype=torch.float,
+                device=get_device(), dtype=torch.float,
             )
             for f in chunk_files
         ])

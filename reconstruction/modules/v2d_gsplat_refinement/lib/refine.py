@@ -52,6 +52,8 @@ import torch
 from PIL import Image, ImageDraw, ImageFont
 from tqdm import tqdm
 
+from v2d.common.device import get_device
+
 from .background import (
     BackgroundGaussians,
     BackgroundPoseField,
@@ -105,6 +107,7 @@ from .losses import (
     temporal_smoothness,
 )
 from .pose_fields import HandPoseField, IntrinsicsField, ObjectPoseField
+from .raster import cap_gaussian_count, cap_train_resolution_scale, warn_gaussian_count
 from .render import render_rgb_depth
 
 
@@ -688,7 +691,7 @@ def refine(
     freeze_bg_rot: bool = False,
     freeze_bg_trans: bool = False,
     weights: LossWeights | None = None,
-    device: str = "cuda",
+    device: str | None = None,       # None = v2d.common.device.get_device()
     seed: int = 0,
 ) -> None:
     if weights is None:
@@ -717,10 +720,11 @@ def refine(
         )
 
     torch.manual_seed(seed)
-    device = torch.device(device)
+    device = torch.device(device) if device is not None else get_device()
 
     # ----- intrinsics, frames, masks ----------------------------------------
     K_init, W, H = load_intrinsics(intrinsics_path, str(device))
+    train_resolution_scale = cap_train_resolution_scale(W, H, train_resolution_scale)
     if train_resolution_scale != 1.0:
         s = float(train_resolution_scale)
         K_init = K_init.clone()
@@ -794,6 +798,7 @@ def refine(
     # ----- learnable state --------------------------------------------------
     obj_verts, obj_colors, _obj_faces = load_object_mesh(object_mesh_path, str(device))
     if object_anchor_mode == "face":
+        warn_gaussian_count(int(_obj_faces.shape[0]), "object (face anchors)")
         if n_obj_gaussians is not None:
             print(f"Object: anchor mode 'face' — ignoring n_obj_gaussians="
                   f"{n_obj_gaussians} (count fixed at {_obj_faces.shape[0]} "
@@ -805,6 +810,7 @@ def refine(
             init_scale_factor  = init_gaussian_scale_factor,
         ).to(device)
     elif object_anchor_mode == "vertex":
+        n_obj_gaussians = cap_gaussian_count(n_obj_gaussians, obj_verts.shape[0], "object")
         if n_obj_gaussians is not None and n_obj_gaussians != obj_verts.shape[0]:
             print(f"Object: resampling mesh surface to {n_obj_gaussians} "
                   f"Gaussians (mesh has {obj_verts.shape[0]} verts).")
@@ -2400,7 +2406,7 @@ def _discrete_rotation_search(
     """
     from .gaussians import axis_angle_to_quat, quat_to_rotmat, rotmat_to_quat
     from .pose_fields import _quat_to_axis_angle
-    from gsplat.rendering import rasterization
+    from .raster import rasterization
 
     n_frames = obj_pose_field.axis_angle.shape[0]
     n_local  = max(1, int(local_frac * (n_candidates - 1)))
@@ -2600,7 +2606,7 @@ def _render_overlay_video_streaming(
     K_panel[0, 2] *= pw / W
     K_panel[1, 2] *= ph / H
 
-    from gsplat.rendering import rasterization
+    from .raster import rasterization
     panel_labels = ["src cam", "top", "side", "behind"]
 
     proc = subprocess.Popen(
@@ -3296,7 +3302,8 @@ def main() -> None:
                    help="Hold background translation at zero.")
     p.add_argument("--w_smooth_bg_rot",     type=float, default=0.1)
     p.add_argument("--w_smooth_bg_trans",   type=float, default=0.1)
-    p.add_argument("--device",                      default="cuda")
+    p.add_argument("--device",                      default=None,
+                   help="Torch device (default: V2D_DEVICE / xpu > cuda > cpu via v2d.common.device).")
     p.add_argument("--seed",            type=int,   default=0)
     args = p.parse_args()
     refine(

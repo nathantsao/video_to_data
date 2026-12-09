@@ -2,10 +2,12 @@
 
 import torch
 
+from v2d.common.device import get_device
+
 
 class FOVEstimator:
-    def __init__(self, name="moge2", device="cuda", **kwargs):
-        self.device = device
+    def __init__(self, name="moge2", device=None, **kwargs):
+        self.device = device or str(get_device(module="sam3d_body"))
 
         if name == "moge2":
             print("########### Using fov estimator: MoGe2...")

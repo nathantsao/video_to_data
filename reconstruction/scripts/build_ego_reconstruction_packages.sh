@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build only Docker images required by run_ego_reconstruction.py.
 #
-# Run from reconstruction/ or repo root. Requires Docker and NVIDIA Container Toolkit.
+# Run from reconstruction/ or repo root. Requires Docker, plus either the NVIDIA Container
+# Toolkit (CUDA) or an Intel GPU with /dev/dri (XPU). The backend follows V2D_DEVICE
+# (xpu|cuda|auto; auto prefers CUDA). On XPU the shared v2d_base:xpu image is built first and
+# the ego_hand_reconstruction and hand_alignment images are not built (CUDA-only).
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +38,12 @@ case "$MODE" in
     ;;
 esac
 
+FLAVOR="$("$PYTHON_BIN" -c 'from v2d.docker.backend import host_flavor; print(host_flavor())')"
+if [[ "$FLAVOR" == "xpu" ]]; then
+  echo "Building shared XPU images v2d_base:xpu and v2d_oneapi:xpu..."
+  "$PYTHON_BIN" -m v2d.docker.build_base
+fi
+
 for module in "${MODULES[@]}"; do
   echo "Building v2d_${module}..."
   "$PYTHON_BIN" -m "v2d.${module}.docker.build"
@@ -42,7 +51,7 @@ done
 
 # The legacy ViPE/DynHaMR pipeline and its alignment adapter are not used by
 # the HaMeR path. Keep them in the standalone full-build mode.
-if [[ "$MODE" == "all" ]]; then
+if [[ "$MODE" == "all" && "$FLAVOR" != "xpu" ]]; then
   echo "Building v2d_ego_hand_reconstruction..."
   "$PYTHON_BIN" modules/v2d_ego_hand_reconstruction/docker/build.py
   echo "Building v2d_hand_alignment..."

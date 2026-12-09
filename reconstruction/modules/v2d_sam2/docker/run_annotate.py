@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import subprocess
 import os
+from v2d.docker.backend import docker_accelerator_args, image_ref
 from v2d.sam2.docker._config import IMAGE_NAME, MODULES_DIR
 
 def run_annotate(video_path: str, prompts_path: str, port: int = 8080, dev: bool = False) -> None:
@@ -17,7 +18,7 @@ def run_annotate(video_path: str, prompts_path: str, port: int = 8080, dev: bool
 
     cmd = [
         "docker", "run", "--rm",
-        "--gpus", "all",
+        *docker_accelerator_args(IMAGE_NAME),
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-p", f"{port}:{port}",
         "-v", f"{video_dir}:/data/video",
@@ -26,7 +27,7 @@ def run_annotate(video_path: str, prompts_path: str, port: int = 8080, dev: bool
     if dev:
         cmd += ["-v", f"{MODULES_DIR}:/workspace"]
     cmd += [
-        IMAGE_NAME,
+        image_ref(IMAGE_NAME),
         "python", "-m", "v2d.sam2.lib.annotate",
         "--video_path", f"/data/video/{video_name}",
         "--prompts_path", f"/data/prompts/{prompts_name}",

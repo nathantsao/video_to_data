@@ -8,6 +8,8 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from v2d.common.device import requested_backend
+
 
 @dataclass(frozen=True)
 class FaceDetection:
@@ -95,6 +97,15 @@ class YuNetFaceDetector:
         self.score_threshold = float(score_threshold)
         self.nms_threshold = float(nms_threshold)
         self.scales = tuple(float(scale) for scale in scales)
+        # Explicit XPU request runs YuNet on the Intel GPU through OpenCV's OpenCL DNN target.
+        # auto/cpu keep the default CPU target. An explicit xpu request fails loudly instead of falling back.
+        backend_id = cv2.dnn.DNN_BACKEND_OPENCV
+        target_id = cv2.dnn.DNN_TARGET_CPU
+        if requested_backend("face_detector") == "xpu":
+            if not cv2.ocl.haveOpenCL():
+                raise RuntimeError("V2D_DEVICE=xpu requested but OpenCV reports no OpenCL device")
+            cv2.ocl.setUseOpenCL(True)
+            target_id = cv2.dnn.DNN_TARGET_OPENCL
         self._detector = cv2.FaceDetectorYN.create(
             str(model_path),
             "",
@@ -102,6 +113,8 @@ class YuNetFaceDetector:
             self.score_threshold,
             self.nms_threshold,
             int(top_k),
+            backend_id,
+            target_id,
         )
 
     def detect(self, frame_rgb: np.ndarray) -> list[FaceDetection]:

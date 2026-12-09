@@ -33,7 +33,7 @@ RUN git clone https://github.com/facebookresearch/sam-3d-objects.git /tmp/sam-3d
 # per-node transform — render_debug_image projections land at the wrong place.
 RUN pip install loguru timm open3d astor easydict networkx
 RUN pip install cumm-cu124 spconv-cu124
-RUN pip install lightning
+RUN pip install lightning optree==0.14.1
 RUN pip install xatlas pyvista pymeshfix igraph imageio
 RUN git clone https://github.com/NVlabs/nvdiffrast /tmp/nvdiffrast && \
     pip install setuptools wheel ninja && \

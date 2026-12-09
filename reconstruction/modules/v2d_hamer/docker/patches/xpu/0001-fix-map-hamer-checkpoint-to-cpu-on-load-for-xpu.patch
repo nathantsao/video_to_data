@@ -1,0 +1,23 @@
+From 714be9b1da6886bc656d7e0824f64563aa246395 Mon Sep 17 00:00:00 2001
+From: "Tsao, Nathan" <325940705+nathantsao@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:38:48 +0800
+Subject: [PATCH 1/2] fix: map hamer checkpoint to cpu on load for xpu
+
+---
+ hamer/models/__init__.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hamer/models/__init__.py b/hamer/models/__init__.py
+index 7261b0a..86afff3 100644
+--- a/hamer/models/__init__.py
++++ b/hamer/models/__init__.py
+@@ -48,5 +48,5 @@ def load_hamer(checkpoint_path=DEFAULT_CHECKPOINT):
+         model_cfg.MODEL.BACKBONE.pop('PRETRAINED_WEIGHTS')
+         model_cfg.freeze()
+ 
+-    model = HAMER.load_from_checkpoint(checkpoint_path, strict=False, cfg=model_cfg)
++    model = HAMER.load_from_checkpoint(checkpoint_path, map_location='cpu', strict=False, cfg=model_cfg)
+     return model, model_cfg
+-- 
+2.43.0
+

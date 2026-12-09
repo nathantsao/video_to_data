@@ -32,10 +32,11 @@ if _FP_DIR not in sys.path:
     sys.path.insert(0, _FP_DIR)
 
 from v2d.common.datatypes import CameraIntrinsics, DepthImage, Mask, Transform3d
+from v2d.common.device import get_device
 from v2d.foundation_pose.lib.fp_utils import nvdiffrast_render, make_mesh_tensors
 from v2d.mesh.lib.mesh import Mesh
+from v2d.rasterize.lib.rasterizer import rasterizer_create
 
-import nvdiffrast.torch as dr
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -87,7 +88,7 @@ def run_correct_depth_scale(
     N = len(pose_files)
     logger.info(f"Computing depth scale corrections for {N} frames")
 
-    glctx = dr.RasterizeCudaContext()
+    glctx = rasterizer_create()
 
     # ---- Render all poses in batches, compute per-frame raw scales ----
     raw_scales = np.full(N, np.nan)
@@ -99,7 +100,7 @@ def run_correct_depth_scale(
         ob_in_cams = torch.stack([
             torch.as_tensor(
                 Transform3d.load(os.path.join(poses_dir, f)).to_matrix(),
-                device='cuda', dtype=torch.float,
+                device=get_device(), dtype=torch.float,
             )
             for f in chunk_files
         ])

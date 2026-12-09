@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from v2d.docker.container import run_in_container
-from v2d.foundation_pose.docker._config import DEV_PRESERVE_VOLUMES, IMAGE_NAME, MODULES_DIR
+from v2d.foundation_pose.docker._config import BACKEND_CHOICES, DEV_PRESERVE_VOLUMES, backend_resolve, IMAGE_NAME, MODULES_DIR
 
 
 def run_video_to_poses(
@@ -13,7 +13,7 @@ def run_video_to_poses(
     mesh_path: str,
     poses_dir: str,
     weights_dir: str,
-    backend: str = "nvidia_tensorrt",
+    backend: str | None = None,
     reference_frame: int = 0,
     target_width: int = None,
     target_height: int = None,
@@ -36,7 +36,7 @@ def run_video_to_poses(
         inputs={"video_path": video_path, "depth_folder": depth_folder, "masks_folder": masks_folder, "camera_intrinsics_path": camera_intrinsics_path, "mesh_path": mesh_path, "weights_dir": weights_dir},
         outputs={"poses_dir": poses_dir},
         extra_args={
-            "backend":                  backend,
+            "backend":                  backend_resolve(backend),
             "reference_frame":          reference_frame,
             "target_width":             target_width,
             "target_height":            target_height,
@@ -70,8 +70,8 @@ if __name__ == "__main__":
     parser.add_argument("--poses_dir", required=True)
     parser.add_argument("--weights_dir", required=True)
     parser.add_argument(
-        "--backend", choices=("nvidia_tensorrt", "nvlabs_pytorch"),
-        default="nvidia_tensorrt",
+        "--backend", choices=BACKEND_CHOICES,
+        default=None,
     )
     parser.add_argument("--reference_frame", type=int, default=0)
     parser.add_argument("--target_width", type=int, default=None)

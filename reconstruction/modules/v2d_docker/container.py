@@ -4,6 +4,15 @@ import os
 import subprocess
 from pathlib import Path
 
+from v2d.docker.backend import (
+    docker_device_args,
+    docker_env,
+    docker_volumes,
+    image_ref,
+    resolve_backend,
+    stage_name,
+)
+
 
 def _base_dir(path: str) -> str:
     """
@@ -63,16 +72,23 @@ def run_in_container(
         if host_dir not in dir_to_mount:
             dir_to_mount[host_dir] = f"/data/{arg_name}"
 
+    backend = resolve_backend(stage_name(image)) if gpus else "cpu"
     cmd = ["docker", "run", "--rm"]
     if gpus:
-        cmd += ["--runtime=nvidia", "--gpus", "all"]
+        cmd += docker_device_args(backend)
     cmd += [
         "--user", f"{os.getuid()}:{os.getgid()}",
         "-e", "HOME=/tmp",
     ]
-    if env:
-        for key, value in env.items():
-            cmd += ["-e", f"{key}={value}"]
+    if gpus:
+        backend_env = {**docker_env(backend), **(env or {})}
+    else:
+        backend_env = dict(env or {})
+    for key, value in backend_env.items():
+        cmd += ["-e", f"{key}={value}"]
+    if gpus:
+        for vol in docker_volumes(backend):
+            cmd += ["-v", vol]
     for host_dir, container_dir in dir_to_mount.items():
         cmd += ["-v", f"{host_dir}:{container_dir}"]
     if dev:
@@ -83,7 +99,7 @@ def run_in_container(
         for vol in extra_volumes:
             cmd += ["-v", vol]
 
-    cmd += [image, "python", "-m", module]
+    cmd += [image_ref(image), "python", "-m", module]
 
     for arg_name, path in {**inputs, **outputs}.items():
         host_dir = _base_dir(path)

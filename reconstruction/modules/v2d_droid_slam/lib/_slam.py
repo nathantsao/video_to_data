@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from v2d.common.datatypes import CameraIntrinsics, DepthImage, Transform3d
+from v2d.common.device import get_device
 
 
 @dataclass
@@ -68,6 +69,9 @@ def _resize_for_droid(
 
 def _load_droid_class():
     """Import the upstream Droid class lazily so module import stays cheap."""
+    # The Intel-enabled DROID-SLAM fork picks its device from DROID_DEVICE (cuda > xpu > cpu when
+    # unset); keep it consistent with the backend selected for this stage via V2D_DEVICE.
+    os.environ.setdefault("DROID_DEVICE", get_device(module="droid_slam").type)
     from droid import Droid  # provided by the DROID-SLAM repo on PYTHONPATH
     return Droid
 
@@ -126,7 +130,7 @@ def _write_pointcloud_ply(droid, scale: float, path: str,
     keyframes. This is what produces clean (non-fuzzy) clouds.
     """
     import torch
-    import droid_backends
+    import droid_backends  # CUDA or SYCL (XPU) build of the same extension
     from lietorch import SE3
 
     video = droid.video

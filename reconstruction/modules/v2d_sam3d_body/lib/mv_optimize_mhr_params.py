@@ -40,6 +40,7 @@ from .estimate_mhr_params import (
     estimate_mhr_params,
     mhr_estimation_cache_matches,
 )
+from v2d.common.device import empty_cache, get_device
 from v2d.mv.vis.renderer import Renderer
 from .renderer_gpu import GPURenderer
 from .visibility import (
@@ -48,7 +49,7 @@ from .visibility import (
 )
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_device(module="sam3d_body")
 
 KEYPOINT_WEIGHTS = torch.ones(70, device=DEVICE)
 KEYPOINT_WEIGHTS[0:5] = (70.0 / 5) / 5  # nose, eyes, ears
@@ -1095,7 +1096,7 @@ def mv_optimize_mhr_params(
     # Free the SAM3D model to reclaim GPU memory for visibility computation.
     # mhr_layer survives via its own reference to model.head_pose.
     del estimator, model
-    torch.cuda.empty_cache()
+    empty_cache(module="sam3d_body")
 
     # --- Pass 2: Keypoint weights by raycasting visibility and optional occlusion mask ---
     gt_weights_all: list[torch.Tensor] = []

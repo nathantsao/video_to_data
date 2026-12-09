@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from v2d.common.device import autocast
 from v2d.common.video import FrameWriter
 
 _predictor = None
@@ -80,7 +81,7 @@ def video_to_masks(
     predictor = _get_predictor(weights_dir)
 
     obj_frames: dict[int, dict[int, np.ndarray]] = {}
-    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    with torch.inference_mode(), autocast(torch.bfloat16):
         inference_state = predictor.init_state(video_path)
 
         for prompt in prompts.prompts:

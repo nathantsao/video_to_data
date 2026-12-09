@@ -1,0 +1,54 @@
+From 7043745cba40337defb667139e96ec75dd63fb50 Mon Sep 17 00:00:00 2001
+From: "Tsao, Nathan" <325940705+nathantsao@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:43:10 +0800
+Subject: [PATCH 2/2] feat: select xpu device in hamer demo, eval, and detector
+
+---
+ demo.py                         | 2 +-
+ eval.py                         | 2 +-
+ hamer/utils/utils_detectron2.py | 3 ++-
+ 3 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/demo.py b/demo.py
+index d8a4141..93c1f82 100644
+--- a/demo.py
++++ b/demo.py
+@@ -38,7 +38,7 @@ def main():
+     model, model_cfg = load_hamer(args.checkpoint)
+ 
+     # Setup HaMeR model
+-    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
++    device = torch.device('xpu') if hasattr(torch, 'xpu') and torch.xpu.is_available() else torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+     model = model.to(device)
+     model.eval()
+ 
+diff --git a/eval.py b/eval.py
+index f119d27..84275be 100644
+--- a/eval.py
++++ b/eval.py
+@@ -35,7 +35,7 @@ def main():
+     model, model_cfg = load_hamer(args.checkpoint)
+ 
+     # Setup HMR2.0 model
+-    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
++    device = torch.device('xpu') if hasattr(torch, 'xpu') and torch.xpu.is_available() else torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+     model = model.to(device)
+     model.eval()
+ 
+diff --git a/hamer/utils/utils_detectron2.py b/hamer/utils/utils_detectron2.py
+index fe01e02..07dfac2 100644
+--- a/hamer/utils/utils_detectron2.py
++++ b/hamer/utils/utils_detectron2.py
+@@ -67,7 +67,8 @@ class DefaultPredictor_Lazy:
+             self.aug = mapper.augmentations
+             self.input_format = mapper.image_format
+ 
+-        self.model.eval().cuda()
++        device = torch.device('xpu') if hasattr(torch, 'xpu') and torch.xpu.is_available() else torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
++        self.model.eval().to(device)
+         if test_dataset:
+             self.metadata = MetadataCatalog.get(test_dataset)
+         assert self.input_format in ["RGB", "BGR"], self.input_format
+-- 
+2.43.0
+

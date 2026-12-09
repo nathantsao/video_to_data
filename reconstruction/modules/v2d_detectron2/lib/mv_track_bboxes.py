@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from v2d.common.device import get_device
 from v2d.mv.rig import RigConfig
 
 from .build_detector import Detector
@@ -15,7 +16,7 @@ from .track_bboxes import (
 )
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_device(module="detectron2")
 
 
 def mv_track_bboxes_from_config(cfg):

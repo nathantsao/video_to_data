@@ -1,0 +1,2072 @@
+diff --git a/INSTALL.md b/INSTALL.md
+index dc0041c3..99615d4e 100644
+--- a/INSTALL.md
++++ b/INSTALL.md
+@@ -135,6 +135,21 @@ To rebuild after installing from a local clone run, `rm -rf build/ **/*.so` then
+ MACOSX_DEPLOYMENT_TARGET=10.14 CC=clang CXX=clang++ pip install -e .
+ ```
+ 
++**Install from a local clone on Ubuntu with Intel GPU:**
++
++Install the Intel [oneAPI toolkit](https://www.intel.com/content/www/us/en/developer/tools/oneapi/oneapi-toolkit-download.html) and [GPU drivers](https://github.com/open-edge-platform/edge-developer-kit-reference-scripts/tree/main).
++
++Then, inside a virtual environment:
++```
++source /opt/intel/oneapi/setvars.sh
++ICPX_BIN="$(dirname -- "$(readlink -f -- "$(command -v icpx)")")"
++export PATH="$ICPX_BIN/compiler:$PATH"
++
++pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/xpu
++pip install --no-build-isolation .
++python setup.py build_ext --inplace
++```
++
+ **Install from local clone on Windows:**
+ 
+ Depending on the version of PyTorch, changes to some PyTorch headers may be needed before compilation. These are often discussed in issues in this repository.
+diff --git a/pytorch3d/csrc/pulsar/global.h b/pytorch3d/csrc/pulsar/global.h
+index 3cea957e..a25c785d 100644
+--- a/pytorch3d/csrc/pulsar/global.h
++++ b/pytorch3d/csrc/pulsar/global.h
+@@ -73,6 +73,12 @@ struct float2 {
+ struct float3 {
+   float x, y, z;
+ };
++inline float2 make_float2(const float& x, const float& y) {
++  float2 res;
++  res.x = x;
++  res.y = y;
++  return res;
++}
+ inline float3 make_float3(const float& x, const float& y, const float& z) {
+   float3 res;
+   res.x = x;
+diff --git a/pytorch3d/csrc/rasterize_coarse/rasterize_coarse.sycl b/pytorch3d/csrc/rasterize_coarse/rasterize_coarse.sycl
+new file mode 100644
+index 00000000..d207edbd
+--- /dev/null
++++ b/pytorch3d/csrc/rasterize_coarse/rasterize_coarse.sycl
+@@ -0,0 +1,271 @@
++#include "pulsar/global.h"
++#include <ATen/ATen.h>
++#include <c10/core/DeviceGuard.h>
++#include <c10/xpu/XPUStream.h>
++#include <sycl/sycl.hpp>
++#include "rasterize_points/rasterization_utils_sycl.h"
++#include "utils/float_math_sycl.h"
++#include "utils/geometry_utils_sycl.h"
++
++#include <cstdint>
++#include <tuple>
++
++namespace {
++
++using namespace sycl;
++using namespace pytorch3d::float_math_sycl;
++using namespace pytorch3d::geometry_utils_sycl;
++using namespace pytorch3d::rasterization_utils_sycl;
++
++class TriangleBoundingBoxKernel;
++class RasterizeCoarseSyclKernel;
++
++inline void TriangleBoundingBoxSyclKernelBody(
++    const int tid,
++    const int F,
++    const float blur_radius,
++    const float* face_verts_ptr,
++    float* bboxes_ptr,
++    bool* should_skip_ptr,
++    const int num_threads) {
++  const float sqrt_radius = sycl::sqrt(blur_radius);
++  for (int f = tid; f < F; f += num_threads) {
++    const float v0x = face_verts_ptr[f * 9 + 0 * 3 + 0];
++    const float v0y = face_verts_ptr[f * 9 + 0 * 3 + 1];
++    const float v0z = face_verts_ptr[f * 9 + 0 * 3 + 2];
++    const float v1x = face_verts_ptr[f * 9 + 1 * 3 + 0];
++    const float v1y = face_verts_ptr[f * 9 + 1 * 3 + 1];
++    const float v1z = face_verts_ptr[f * 9 + 1 * 3 + 2];
++    const float v2x = face_verts_ptr[f * 9 + 2 * 3 + 0];
++    const float v2y = face_verts_ptr[f * 9 + 2 * 3 + 1];
++    const float v2z = face_verts_ptr[f * 9 + 2 * 3 + 2];
++    const float xmin = FloatMin3(v0x, v1x, v2x) - sqrt_radius;
++    const float xmax = FloatMax3(v0x, v1x, v2x) + sqrt_radius;
++    const float ymin = FloatMin3(v0y, v1y, v2y) - sqrt_radius;
++    const float ymax = FloatMax3(v0y, v1y, v2y) + sqrt_radius;
++    const float zmin = FloatMin3(v0z, v1z, v2z);
++    const bool skip = zmin < kEpsilon;
++    bboxes_ptr[0 * F + f] = xmin;
++    bboxes_ptr[1 * F + f] = xmax;
++    bboxes_ptr[2 * F + f] = ymin;
++    bboxes_ptr[3 * F + f] = ymax;
++    should_skip_ptr[f] = skip;
++  }
++}
++
++inline void RasterizeCoarseSyclKernelBody(
++    const int bin,
++    const float* bboxes_ptr,
++    const bool* should_skip_ptr,
++    const int64_t* elem_first_idxs_ptr,
++    const int64_t* elems_per_batch_ptr,
++    int32_t* bin_elems_ptr,
++    const int E,
++    const int H,
++    const int W,
++    const int bin_size,
++    const int M,
++    const int num_bins_y,
++    const int num_bins_x,
++    sycl::stream output) {
++  const int batch_idx = bin / (num_bins_y * num_bins_x);
++  const int by = (bin / num_bins_x) % num_bins_y;
++  const int bx = bin % num_bins_x;
++  const float NDC_x_half_range = NonSquareNdcRange(W, H) / 2.0f;
++  const float NDC_y_half_range = NonSquareNdcRange(H, W) / 2.0f;
++  const float half_pix_x = NDC_x_half_range / W;
++  const float half_pix_y = NDC_y_half_range / H;
++  const float bin_y_min =
++      PixToNonSquareNdc(by * bin_size, H, W) - half_pix_y;
++  const float bin_y_max =
++      PixToNonSquareNdc((by + 1) * bin_size - 1, H, W) + half_pix_y;
++  const float bin_x_max =
++      PixToNonSquareNdc((bx + 1) * bin_size - 1, W, H) + half_pix_x;
++  const float bin_x_min =
++      PixToNonSquareNdc(bx * bin_size, W, H) - half_pix_x;
++  const int64_t elem_start_idx = elem_first_idxs_ptr[batch_idx];
++  const int64_t elem_stop_idx =
++      elem_start_idx + elems_per_batch_ptr[batch_idx];
++  constexpr int chunk_size = 512;
++  const int chunks_per_batch = 1 + (E - 1) / chunk_size;
++  int count = 0;
++  for (int chunk_idx = 0; chunk_idx < chunks_per_batch; ++chunk_idx) {
++    const int elem_chunk_start_idx = chunk_idx * chunk_size;
++    int chunk_count = 0;
++    for (int e = 0; e < chunk_size; ++e) {
++      const int e_idx = elem_chunk_start_idx + e;
++      if (e_idx < elem_start_idx || e_idx >= elem_stop_idx ||
++          should_skip_ptr[e_idx]) {
++        continue;
++      }
++      const float xmin = bboxes_ptr[0 * E + e_idx];
++      const float xmax = bboxes_ptr[1 * E + e_idx];
++      const float ymin = bboxes_ptr[2 * E + e_idx];
++      const float ymax = bboxes_ptr[3 * E + e_idx];
++      const bool x_overlap = (xmin <= bin_x_max) && (bin_x_min < xmax);
++      const bool y_overlap = (ymin <= bin_y_max) && (bin_y_min < ymax);
++      chunk_count += y_overlap && x_overlap;
++    }
++    if (count + chunk_count <= M) {
++      for (int e = 0; e < chunk_size; ++e) {
++        const int e_idx = elem_chunk_start_idx + e;
++        if (e_idx < elem_start_idx || e_idx >= elem_stop_idx ||
++            should_skip_ptr[e_idx]) {
++          continue;
++        }
++        const float xmin = bboxes_ptr[0 * E + e_idx];
++        const float xmax = bboxes_ptr[1 * E + e_idx];
++        const float ymin = bboxes_ptr[2 * E + e_idx];
++        const float ymax = bboxes_ptr[3 * E + e_idx];
++        const bool x_overlap = (xmin <= bin_x_max) && (bin_x_min < xmax);
++        const bool y_overlap = (ymin <= bin_y_max) && (bin_y_min < ymax);
++        if (y_overlap && x_overlap) {
++          bin_elems_ptr[bin * M + count] = e_idx;
++          ++count;
++        }
++      }
++    } else {
++      count += chunk_count;
++    }
++  }
++  if (count > M) {
++    const char* warning =
++        "Bin size was too small in the coarse rasterization phase. "
++        "This caused an overflow, meaning output may be incomplete. "
++        "To solve, "
++        "try increasing max_faces_per_bin / max_points_per_bin, "
++        "decreasing bin_size, "
++        "or setting bin_size to 0 to use the naive rasterization.";
++    output << warning;
++  }
++}
++
++} // namespace
++
++at::Tensor RasterizeCoarseXpu(
++    const at::Tensor& bboxes,
++    const at::Tensor& should_skip,
++    const at::Tensor& elem_first_idxs,
++    const at::Tensor& elems_per_batch,
++    const std::tuple<int, int> image_size,
++    const int bin_size,
++    const int max_elems_per_bin) {
++  c10::DeviceGuard device_guard(bboxes.device());
++  auto stream = c10::xpu::getCurrentXPUStream();
++
++  const int H = std::get<0>(image_size);
++  const int W = std::get<1>(image_size);
++
++  const int E = bboxes.size(1);
++  const int N = elems_per_batch.size(0);
++  const int M = max_elems_per_bin;
++
++  const int num_bins_y = 1 + (H - 1) / bin_size;
++  const int num_bins_x = 1 + (W - 1) / bin_size;
++
++  TORCH_CHECK(
++      num_bins_y < kMaxItemsPerBin && num_bins_x < kMaxItemsPerBin,
++      "In RasterizeCoarseXpu got num_bins_y: ", num_bins_y,
++      ", num_bins_x: ", num_bins_x, "; that's too many!");
++
++  auto opts = elems_per_batch.options().dtype(at::kInt);
++  at::Tensor bin_elems = at::full({N, num_bins_y, num_bins_x, M}, -1, opts);
++
++  if (bin_elems.numel() == 0) {
++    return bin_elems;
++  }
++
++  auto bboxes_contiguous = bboxes.contiguous();
++  auto should_skip_contiguous = should_skip.contiguous();
++  auto elem_first_idxs_contiguous = elem_first_idxs.contiguous();
++  auto elems_per_batch_contiguous = elems_per_batch.contiguous();
++
++  const float* bboxes_ptr = bboxes_contiguous.data_ptr<float>();
++  const bool* should_skip_ptr = should_skip_contiguous.data_ptr<bool>();
++  const int64_t* elem_first_idxs_ptr = elem_first_idxs_contiguous.data_ptr<int64_t>();
++  const int64_t* elems_per_batch_ptr = elems_per_batch_contiguous.data_ptr<int64_t>();
++  int32_t* bin_elems_ptr = bin_elems.data_ptr<int32_t>();
++
++  stream.queue().submit([&](handler& cgh) {
++    sycl::stream output(8192, 1024, cgh);
++    cgh.parallel_for<RasterizeCoarseSyclKernel>(
++        range<1>(N * num_bins_y * num_bins_x),
++        [=](id<1> item) {
++          RasterizeCoarseSyclKernelBody(
++              item[0],
++              bboxes_ptr,
++              should_skip_ptr,
++              elem_first_idxs_ptr,
++              elems_per_batch_ptr,
++              bin_elems_ptr,
++              E,
++              H,
++              W,
++              bin_size,
++              M,
++              num_bins_y,
++              num_bins_x,
++              output);
++        });
++  });
++  return bin_elems;
++}
++
++at::Tensor RasterizeMeshesCoarseXpu(
++    const at::Tensor& face_verts,
++    const at::Tensor& mesh_to_face_first_idx,
++    const at::Tensor& num_faces_per_mesh,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int bin_size,
++    const int max_faces_per_bin) {
++  TORCH_CHECK(
++      face_verts.ndimension() == 3 && face_verts.size(1) == 3 &&
++          face_verts.size(2) == 3 && face_verts.scalar_type() == at::kFloat,
++      "face_verts must have dimensions (num_faces, 3, 3) and dtype float32");
++  TORCH_CHECK(bin_size > 0 && max_faces_per_bin > 0, "invalid bin dimensions");
++  TORCH_CHECK(
++      face_verts.device().is_xpu() &&
++          mesh_to_face_first_idx.device() == face_verts.device() &&
++          num_faces_per_mesh.device() == face_verts.device(),
++      "RasterizeMeshesCoarseXpu expects all inputs on the same XPU");
++
++  c10::DeviceGuard device_guard(face_verts.device());
++  auto stream = c10::xpu::getCurrentXPUStream();
++  const int F = face_verts.size(0);
++  auto float_opts = face_verts.options().dtype(at::kFloat);
++  auto bool_opts = face_verts.options().dtype(at::kBool);
++  at::Tensor bboxes = at::empty({4, F}, float_opts);
++  at::Tensor should_skip = at::empty({F}, bool_opts);
++  auto face_verts_contiguous = face_verts.contiguous();
++  const float* face_verts_ptr = face_verts_contiguous.data_ptr<float>();
++  float* bboxes_ptr = bboxes.data_ptr<float>();
++  bool* should_skip_ptr = should_skip.data_ptr<bool>();
++
++  const size_t blocks = 128;
++  const size_t threads = 256;
++  if (F > 0) {
++    const int num_threads = blocks * threads;
++    stream.queue().parallel_for<TriangleBoundingBoxKernel>(
++        range<1>(blocks * threads),
++        [=](id<1> item) {
++          TriangleBoundingBoxSyclKernelBody(
++              item[0],
++              F,
++              blur_radius,
++              face_verts_ptr,
++              bboxes_ptr,
++              should_skip_ptr,
++              num_threads);
++        });
++  }
++
++  return RasterizeCoarseXpu(
++      bboxes,
++      should_skip,
++      mesh_to_face_first_idx,
++      num_faces_per_mesh,
++      image_size,
++      bin_size,
++      max_faces_per_bin);
++}
+\ No newline at end of file
+diff --git a/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.h b/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.h
+index 584aa023..b05bf552 100644
+--- a/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.h
++++ b/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.h
+@@ -44,6 +44,21 @@ RasterizeMeshesNaiveCuda(
+     const bool clip_barycentric_coords,
+     const bool cull_backfaces);
+ #endif
++
++#ifdef WITH_XPU
++std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++RasterizeMeshesNaiveXpu(
++    const torch::Tensor& face_verts,
++    const torch::Tensor& mesh_to_face_first_idx,
++    const torch::Tensor& num_faces_per_mesh,
++    const torch::Tensor& clipped_faces_neighbor_idx,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int faces_per_pixel,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces);
++#endif
+ // Forward pass for rasterizing a batch of meshes.
+ //
+ // Args:
+@@ -136,6 +151,27 @@ RasterizeMeshesNaive(
+         cull_backfaces);
+ #else
+     AT_ERROR("Not compiled with GPU support");
++#endif
++  } else if (face_verts.device().is_xpu()) {
++#ifdef WITH_XPU
++    TORCH_CHECK(
++        mesh_to_face_first_idx.device() == face_verts.device() &&
++            num_faces_per_mesh.device() == face_verts.device() &&
++            clipped_faces_neighbor_idx.device() == face_verts.device(),
++        "RasterizeMeshesNaiveXpu expects all inputs on the same XPU");
++    return RasterizeMeshesNaiveXpu(
++        face_verts,
++        mesh_to_face_first_idx,
++        num_faces_per_mesh,
++        clipped_faces_neighbor_idx,
++        image_size,
++        blur_radius,
++        faces_per_pixel,
++        perspective_correct,
++        clip_barycentric_coords,
++        cull_backfaces);
++#else
++    TORCH_CHECK(false, "PyTorch3D was not built with XPU support");
+ #endif
+   } else {
+     return RasterizeMeshesNaiveCpu(
+@@ -176,6 +212,17 @@ torch::Tensor RasterizeMeshesBackwardCuda(
+     const bool clip_barycentric_coords);
+ #endif
+ 
++#ifdef WITH_XPU
++at::Tensor RasterizeMeshesBackwardXpu(
++    const at::Tensor& face_verts,
++    const at::Tensor& pix_to_face,
++    const at::Tensor& grad_zbuf,
++    const at::Tensor& grad_bary,
++    const at::Tensor& grad_dists,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords);
++#endif
++
+ // Args:
+ //    face_verts: float32 Tensor of shape (F, 3, 3) (from forward pass) giving
+ //                (packed) vertex positions for faces in all the meshes in
+@@ -230,6 +277,23 @@ torch::Tensor RasterizeMeshesBackward(
+         clip_barycentric_coords);
+ #else
+     AT_ERROR("Not compiled with GPU support");
++#endif
++  } else if (face_verts.device().is_xpu()) {
++#ifdef WITH_XPU
++    CHECK_XPU(pix_to_face);
++    CHECK_XPU(grad_zbuf);
++    CHECK_XPU(grad_bary);
++    CHECK_XPU(grad_dists);
++    return RasterizeMeshesBackwardXpu(
++        face_verts,
++        pix_to_face,
++        grad_zbuf,
++        grad_bary,
++        grad_dists,
++        perspective_correct,
++        clip_barycentric_coords);
++#else
++    AT_ERROR("Not compiled with XPU support");
+ #endif
+   } else {
+     return RasterizeMeshesBackwardCpu(
+@@ -258,6 +322,17 @@ torch::Tensor RasterizeMeshesCoarseCpu(
+     const int bin_size,
+     const int max_faces_per_bin);
+ 
++#ifdef WITH_XPU
++torch::Tensor RasterizeMeshesCoarseXpu(
++    const torch::Tensor& face_verts,
++    const torch::Tensor& mesh_to_face_first_idx,
++    const torch::Tensor& num_faces_per_mesh,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int bin_size,
++    const int max_faces_per_bin);
++#endif
++
+ // Args:
+ //    face_verts: Tensor of shape (F, 3, 3) giving (packed) vertex positions for
+ //                faces in all the meshes in the batch. Concretely,
+@@ -304,6 +379,21 @@ torch::Tensor RasterizeMeshesCoarse(
+         max_faces_per_bin);
+ #else
+     AT_ERROR("Not compiled with GPU support");
++#endif
++  } else if (face_verts.device().is_xpu()) {
++#ifdef WITH_XPU
++    CHECK_XPU(mesh_to_face_first_idx);
++    CHECK_XPU(num_faces_per_mesh);
++    return RasterizeMeshesCoarseXpu(
++        face_verts,
++        mesh_to_face_first_idx,
++        num_faces_per_mesh,
++        image_size,
++        blur_radius,
++        bin_size,
++        max_faces_per_bin);
++#else
++    AT_ERROR("PyTorch3D was not built with XPU support");
+ #endif
+   } else {
+     return RasterizeMeshesCoarseCpu(
+@@ -335,6 +425,21 @@ RasterizeMeshesFineCuda(
+     const bool clip_barycentric_coords,
+     const bool cull_backfaces);
+ #endif
++
++#ifdef WITH_XPU
++std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++RasterizeMeshesFineXpu(
++    const torch::Tensor& face_verts,
++    const torch::Tensor& bin_faces,
++    const torch::Tensor& clipped_faces_neighbor_idx,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int bin_size,
++    const int faces_per_pixel,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces);
++#endif
+ // Args:
+ //    face_verts: Tensor of shape (F, 3, 3) giving (packed) vertex positions for
+ //                faces in all the meshes in the batch. Concretely,
+@@ -421,6 +526,24 @@ RasterizeMeshesFine(
+         cull_backfaces);
+ #else
+     AT_ERROR("Not compiled with GPU support");
++#endif
++  } else if (face_verts.device().is_xpu()) {
++#ifdef WITH_XPU
++    CHECK_XPU(bin_faces);
++    CHECK_XPU(clipped_faces_neighbor_idx);
++    return RasterizeMeshesFineXpu(
++        face_verts,
++        bin_faces,
++        clipped_faces_neighbor_idx,
++        image_size,
++        blur_radius,
++        bin_size,
++        faces_per_pixel,
++        perspective_correct,
++        clip_barycentric_coords,
++        cull_backfaces);
++#else
++    AT_ERROR("PyTorch3D was not built with XPU support");
+ #endif
+   } else {
+     AT_ERROR("NOT IMPLEMENTED");
+diff --git a/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.sycl b/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.sycl
+new file mode 100644
+index 00000000..8057f9e1
+--- /dev/null
++++ b/pytorch3d/csrc/rasterize_meshes/rasterize_meshes.sycl
+@@ -0,0 +1,730 @@
++#include "pulsar/global.h"
++#include <ATen/ATen.h>
++#include <c10/core/DeviceGuard.h>
++#include <c10/xpu/XPUStream.h>
++#include <oneapi/dpl/tuple>
++#include <sycl/sycl.hpp>
++#include <torch/types.h>
++#include "utils/geometry_utils_sycl.h"
++#include "utils/float_math_sycl.h"
++#include "rasterize_points/rasterization_utils_sycl.h"
++
++#include <cstdint>
++#include <tuple>
++
++namespace {
++
++using namespace pytorch3d::float_math_sycl;
++using namespace pytorch3d::geometry_utils_sycl;
++using namespace pytorch3d::rasterization_utils_sycl;
++
++struct Pixel {
++  float z;
++  int64_t idx;
++  float dist;
++  float3 bary;
++};
++
++class RasterizeMeshesNaiveXpuKernel;
++class RasterizeMeshesFineXpuKernel;
++class RasterizeMeshesBackwardXpuKernel;
++
++inline bool operator<(const Pixel& a, const Pixel& b) {
++  return a.z < b.z || (a.z == b.z && a.idx < b.idx);
++}
++
++inline oneapi::dpl::tuple<float3, float3, float3> GetSingleFaceVerts(
++    const float* face_verts,
++    int face_idx) {
++  const float x0 = face_verts[face_idx * 9 + 0];
++  const float y0 = face_verts[face_idx * 9 + 1];
++  const float z0 = face_verts[face_idx * 9 + 2];
++  const float x1 = face_verts[face_idx * 9 + 3];
++  const float y1 = face_verts[face_idx * 9 + 4];
++  const float z1 = face_verts[face_idx * 9 + 5];
++  const float x2 = face_verts[face_idx * 9 + 6];
++  const float y2 = face_verts[face_idx * 9 + 7];
++  const float z2 = face_verts[face_idx * 9 + 8];
++
++  const float3 v0xyz = make_float3(x0, y0, z0);
++  const float3 v1xyz = make_float3(x1, y1, z1);
++  const float3 v2xyz = make_float3(x2, y2, z2);
++
++  return oneapi::dpl::make_tuple(v0xyz, v1xyz, v2xyz);
++}
++
++inline oneapi::dpl::tuple<float2, float2, float2> GetFaceBoundingBox(
++  float3 v0,
++  float3 v1,
++  float3 v2) {
++  const float xmin = FloatMin3(v0.x, v1.x, v2.x);
++  const float ymin = FloatMin3(v0.y, v1.y, v2.y);
++  const float zmin = FloatMin3(v0.z, v1.z, v2.z);
++  const float xmax = FloatMax3(v0.x, v1.x, v2.x);
++  const float ymax = FloatMax3(v0.y, v1.y, v2.y);
++  const float zmax = FloatMax3(v0.z, v1.z, v2.z);
++
++  return oneapi::dpl::make_tuple(
++      make_float2(xmin, xmax),
++      make_float2(ymin, ymax),
++      make_float2(zmin, zmax));
++}
++
++inline bool CheckPointOutsideBoundingBox(
++    float3 v0,
++    float3 v1,
++    float3 v2,
++    float blur_radius,
++    float2 pxy) {
++  const auto bbox = GetFaceBoundingBox(v0, v1, v2);
++  const float2 xlims = oneapi::dpl::get<0>(bbox);
++  const float2 ylims = oneapi::dpl::get<1>(bbox);
++  const float2 zlims = oneapi::dpl::get<2>(bbox);
++
++  const float x_min = xlims.x - blur_radius;
++  const float y_min = ylims.x - blur_radius;
++  const float x_max = xlims.y + blur_radius;
++  const float y_max = ylims.y + blur_radius;
++
++  const bool z_invalid = zlims.x < kEpsilon;
++
++  return (
++      pxy.x > x_max || pxy.x < x_min || pxy.y > y_max || pxy.y < y_min ||
++      z_invalid);
++}
++
++template <typename FaceQ>
++inline void CheckPixelInsideFace(
++    const float* face_verts,
++    const int64_t* clipped_faces_neighbor_idx,
++    const int face_idx,
++    int& q_size,
++    float& q_max_z,
++    int& q_max_idx,
++    FaceQ& q,
++    const float blur_radius,
++    const float2 pxy,
++    const int K,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces) {
++  const auto v012 = GetSingleFaceVerts(face_verts, face_idx);
++  const float3 v0 = oneapi::dpl::get<0>(v012);
++  const float3 v1 = oneapi::dpl::get<1>(v012);
++  const float3 v2 = oneapi::dpl::get<2>(v012);
++
++  const float2 v0xy = make_float2(v0.x, v0.y);
++  const float2 v1xy = make_float2(v1.x, v1.y);
++  const float2 v2xy = make_float2(v2.x, v2.y);
++
++  const float zmax = FloatMax3(v0.z, v1.z, v2.z);
++  const bool outside_bbox = CheckPointOutsideBoundingBox(
++      v0, v1, v2, sycl::sqrt(blur_radius), pxy);
++  const float face_area = EdgeFunctionForward(v0xy, v1xy, v2xy);
++  const bool back_face = face_area < 0.0;
++  const bool zero_face_area =
++      face_area <= kEpsilon && face_area >= -1.0f * kEpsilon;
++
++  if (zmax < 0 || (cull_backfaces && back_face) || outside_bbox ||
++      zero_face_area) {
++    return;
++  }
++
++  const float3 p_bary0 = BarycentricCoordsForward(pxy, v0xy, v1xy, v2xy);
++  const float3 p_bary = !perspective_correct
++      ? p_bary0
++      : BarycentricPerspectiveCorrectionForward(p_bary0, v0.z, v1.z, v2.z);
++  const float3 p_bary_clip =
++      !clip_barycentric_coords ? p_bary : BarycentricClipForward(p_bary);
++  const float pz =
++      p_bary_clip.x * v0.z + p_bary_clip.y * v1.z + p_bary_clip.z * v2.z;
++
++  if (pz < 0) {
++    return;
++  }
++
++  const float dist = PointTriangleDistanceForward(pxy, v0xy, v1xy, v2xy);
++
++  const bool inside = p_bary.x > 0.0f && p_bary.y > 0.0f && p_bary.z > 0.0f;
++  const float signed_dist = inside ? -dist : dist;
++  if (!inside && dist >= blur_radius) {
++    return;
++  }
++
++  const int neighbor_idx = clipped_faces_neighbor_idx[face_idx];
++  int neighbor_idx_top_k = -1;
++
++  if (neighbor_idx != -1) {
++    for (int i = 0; i < q_size; i++) {
++      if (q[i].idx == neighbor_idx) {
++        neighbor_idx_top_k = i;
++        break;
++      }
++    }
++  }
++  if (neighbor_idx_top_k != -1) {
++    float neighbor_dist = sycl::fabs(q[neighbor_idx_top_k].dist);
++    if (dist < neighbor_dist) {
++      q[neighbor_idx_top_k] = {pz, face_idx, signed_dist, p_bary_clip};
++
++      if (pz > q_max_z) {
++        q_max_z = pz;
++        q_max_idx = neighbor_idx_top_k;
++      }
++    }
++  } else {
++    if (q_size < K) {
++      q[q_size] = {pz, face_idx, signed_dist, p_bary_clip};
++      if (pz > q_max_z) {
++        q_max_z = pz;
++        q_max_idx = q_size;
++      }
++      q_size++;
++    } else if (pz < q_max_z) {
++      q[q_max_idx] = {pz, face_idx, signed_dist, p_bary_clip};
++      q_max_z = pz;
++      for (int i = 0; i < K; i++) {
++        if (q[i].z > q_max_z) {
++          q_max_z = q[i].z;
++          q_max_idx = i;
++        }
++      }
++    }
++  }
++}
++
++inline void RasterizeMeshesNaiveXpuKernelBody(
++    const int i,
++    const float* face_verts_ptr,
++    const int64_t* mesh_to_face_first_idx_ptr,
++    const int64_t* num_faces_per_mesh_ptr,
++    const int64_t* clipped_faces_neighbor_idx_ptr,
++    int64_t* face_idxs_ptr,
++    float* zbuf_ptr,
++    float* pix_dists_ptr,
++    float* bary_ptr,
++    const float blur_radius,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces,
++    const int H,
++    const int W,
++    const int K) {
++  const int n = i / (H * W);
++  const int pix_idx = i % (H * W);
++  const int yi = H - 1 - pix_idx / W;
++  const int xi = W - 1 - pix_idx % W;
++
++  const float xf = PixToNonSquareNdc(xi, W, H);
++  const float yf = PixToNonSquareNdc(yi, H, W);
++  const float2 pxy = make_float2(xf, yf);
++
++  Pixel q[kMaxPointsPerPixel];
++  int q_size = 0;
++  float q_max_z = -1000;
++  int q_max_idx = -1;
++
++  const int64_t face_start_idx = mesh_to_face_first_idx_ptr[n];
++  const int64_t face_stop_idx =
++      face_start_idx + num_faces_per_mesh_ptr[n];
++
++  for (int f = face_start_idx; f < face_stop_idx; ++f) {
++    CheckPixelInsideFace(
++        face_verts_ptr,
++        clipped_faces_neighbor_idx_ptr,
++        f,
++        q_size,
++        q_max_z,
++        q_max_idx,
++        q,
++        blur_radius,
++        pxy,
++        K,
++        perspective_correct,
++        clip_barycentric_coords,
++        cull_backfaces);
++  }
++
++  BubbleSort(q, q_size);
++  const int idx = n * H * W * K + pix_idx * K;
++  for (int k = 0; k < q_size; ++k) {
++    face_idxs_ptr[idx + k] = q[k].idx;
++    zbuf_ptr[idx + k] = q[k].z;
++    pix_dists_ptr[idx + k] = q[k].dist;
++    bary_ptr[(idx + k) * 3 + 0] = q[k].bary.x;
++    bary_ptr[(idx + k) * 3 + 1] = q[k].bary.y;
++    bary_ptr[(idx + k) * 3 + 2] = q[k].bary.z;
++  }
++}
++
++inline void RasterizeMeshesBackwardXpuKernelBody(
++    const int t_i,
++    const float* face_verts_ptr,
++    const int64_t* pix_to_face_ptr,
++    const float* grad_zbuf_ptr,
++    const float* grad_bary_ptr,
++    const float* grad_dists_ptr,
++    float* grad_face_verts_ptr,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const int H,
++    const int W,
++    const int K) {
++  const int n = t_i / (H * W);
++  const int pix_idx = t_i % (H * W);
++  const int yi = H - 1 - pix_idx / W;
++  const int xi = W - 1 - pix_idx % W;
++  const float xf = PixToNonSquareNdc(xi, W, H);
++  const float yf = PixToNonSquareNdc(yi, H, W);
++  const float2 pxy = make_float2(xf, yf);
++
++  for (int k = 0; k < K; k++) {
++    const int i = n * H * W * K + pix_idx * K + k;
++    const int f = pix_to_face_ptr[i];
++    if (f < 0) {
++      continue;
++    }
++    const auto v012 = GetSingleFaceVerts(face_verts_ptr, f);
++    const float3 v0 = oneapi::dpl::get<0>(v012);
++    const float3 v1 = oneapi::dpl::get<1>(v012);
++    const float3 v2 = oneapi::dpl::get<2>(v012);
++
++    const float2 v0xy = make_float2(v0.x, v0.y);
++    const float2 v1xy = make_float2(v1.x, v1.y);
++    const float2 v2xy = make_float2(v2.x, v2.y);
++
++    const float grad_dist_upstream = grad_dists_ptr[i];
++    const float grad_zbuf_upstream = grad_zbuf_ptr[i];
++    const float grad_bary_upstream_w0 = grad_bary_ptr[i * 3 + 0];
++    const float grad_bary_upstream_w1 = grad_bary_ptr[i * 3 + 1];
++    const float grad_bary_upstream_w2 = grad_bary_ptr[i * 3 + 2];
++    const float3 grad_bary_upstream = make_float3(
++        grad_bary_upstream_w0, grad_bary_upstream_w1, grad_bary_upstream_w2);
++
++    const float3 b_w = BarycentricCoordsForward(pxy, v0xy, v1xy, v2xy);
++    const float3 b_pp = !perspective_correct
++        ? b_w
++        : BarycentricPerspectiveCorrectionForward(b_w, v0.z, v1.z, v2.z);
++
++    const float3 b_w_clip =
++        !clip_barycentric_coords ? b_pp : BarycentricClipForward(b_pp);
++
++    const bool inside = b_pp.x > 0.0f && b_pp.y > 0.0f && b_pp.z > 0.0f;
++    const float sign = inside ? -1.0f : 1.0f;
++
++    auto grad_dist_f = PointTriangleDistanceBackward(
++        pxy, v0xy, v1xy, v2xy, sign * grad_dist_upstream);
++    const float2 ddist_d_v0 = oneapi::dpl::get<1>(grad_dist_f);
++    const float2 ddist_d_v1 = oneapi::dpl::get<2>(grad_dist_f);
++    const float2 ddist_d_v2 = oneapi::dpl::get<3>(grad_dist_f);
++
++    const float3 d_zbuf_d_bwclip = make_float3(v0.z, v1.z, v2.z);
++    const float3 grad_bary_f_sum =
++        grad_bary_upstream + grad_zbuf_upstream * d_zbuf_d_bwclip;
++    float3 grad_bary0 = grad_bary_f_sum;
++
++    if (clip_barycentric_coords) {
++      grad_bary0 = BarycentricClipBackward(b_w, grad_bary_f_sum);
++    }
++
++    float dz0_persp = 0.0f, dz1_persp = 0.0f, dz2_persp = 0.0f;
++    if (perspective_correct) {
++      auto perspective_grads = BarycentricPerspectiveCorrectionBackward(
++          b_w, v0.z, v1.z, v2.z, grad_bary0);
++      grad_bary0 = oneapi::dpl::get<0>(perspective_grads);
++      dz0_persp = oneapi::dpl::get<1>(perspective_grads);
++      dz1_persp = oneapi::dpl::get<2>(perspective_grads);
++      dz2_persp = oneapi::dpl::get<3>(perspective_grads);
++    }
++
++    auto grad_bary_f =
++        BarycentricCoordsBackward(pxy, v0xy, v1xy, v2xy, grad_bary0);
++    const float2 dbary_d_v0 = oneapi::dpl::get<1>(grad_bary_f);
++    const float2 dbary_d_v1 = oneapi::dpl::get<2>(grad_bary_f);
++    const float2 dbary_d_v2 = oneapi::dpl::get<3>(grad_bary_f);
++
++    using AtomicFloatRef = sycl::atomic_ref<
++        float,
++        sycl::memory_order::relaxed,
++        sycl::memory_scope::device,
++        sycl::access::address_space::global_space>;
++    AtomicFloatRef atomic_grad_face_verts_0(grad_face_verts_ptr[f * 9 + 0]);
++    atomic_grad_face_verts_0.fetch_add(dbary_d_v0.x + ddist_d_v0.x);
++    AtomicFloatRef atomic_grad_face_verts_1(grad_face_verts_ptr[f * 9 + 1]);
++    atomic_grad_face_verts_1.fetch_add(dbary_d_v0.y + ddist_d_v0.y);
++    AtomicFloatRef atomic_grad_face_verts_2(grad_face_verts_ptr[f * 9 + 2]);
++    atomic_grad_face_verts_2.fetch_add(
++        grad_zbuf_upstream * b_w_clip.x + dz0_persp);
++    AtomicFloatRef atomic_grad_face_verts_3(grad_face_verts_ptr[f * 9 + 3]);
++    atomic_grad_face_verts_3.fetch_add(dbary_d_v1.x + ddist_d_v1.x);
++    AtomicFloatRef atomic_grad_face_verts_4(grad_face_verts_ptr[f * 9 + 4]);
++    atomic_grad_face_verts_4.fetch_add(dbary_d_v1.y + ddist_d_v1.y);
++    AtomicFloatRef atomic_grad_face_verts_5(grad_face_verts_ptr[f * 9 + 5]);
++    atomic_grad_face_verts_5.fetch_add(
++        grad_zbuf_upstream * b_w_clip.y + dz1_persp);
++    AtomicFloatRef atomic_grad_face_verts_6(grad_face_verts_ptr[f * 9 + 6]);
++    atomic_grad_face_verts_6.fetch_add(dbary_d_v2.x + ddist_d_v2.x);
++    AtomicFloatRef atomic_grad_face_verts_7(grad_face_verts_ptr[f * 9 + 7]);
++    atomic_grad_face_verts_7.fetch_add(dbary_d_v2.y + ddist_d_v2.y);
++    AtomicFloatRef atomic_grad_face_verts_8(grad_face_verts_ptr[f * 9 + 8]);
++    atomic_grad_face_verts_8.fetch_add(
++        grad_zbuf_upstream * b_w_clip.z + dz2_persp);
++  }
++}
++
++inline void RasterizeMeshesFineXpuKernelBody(
++    const int64_t pixel,
++    const float* verts_ptr,
++    const int32_t* bins_ptr,
++    const int64_t* neighbor_ptr,
++    int64_t* indices_ptr,
++    float* z_ptr,
++    float* dist_ptr,
++    float* bary_ptr,
++    const float blur_radius,
++    const int bin_size,
++    const int faces_per_pixel,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces,
++    const int BH,
++    const int BW,
++    const int M,
++    const int H,
++    const int W) {
++  const int local_y = (pixel / bin_size) % bin_size;
++  const int local_x = pixel % bin_size;
++  const int64_t bin = pixel / (bin_size * bin_size);
++  const int n = bin / (BH * BW);
++  const int by = (bin / BW) % BH;
++  const int bx = bin % BW;
++  const int yi = by * bin_size + local_y;
++  const int xi = bx * bin_size + local_x;
++  if (yi >= H || xi >= W) {
++    return;
++  }
++  const float xf = PixToNonSquareNdc(xi, W, H);
++  const float yf = PixToNonSquareNdc(yi, H, W);
++  const float2 pxy = make_float2(xf, yf);
++  Pixel q[kMaxPointsPerPixel];
++  int q_size = 0;
++  float q_max_z = -1000.0f;
++  int q_max_idx = -1;
++  for (int m = 0; m < M; ++m) {
++    const int f = bins_ptr[bin * M + m];
++    if (f < 0) {
++      continue;
++    }
++    CheckPixelInsideFace(
++        verts_ptr,
++        neighbor_ptr,
++        f,
++        q_size,
++        q_max_z,
++        q_max_idx,
++        q,
++        blur_radius,
++        pxy,
++        faces_per_pixel,
++        perspective_correct,
++        clip_barycentric_coords,
++        cull_backfaces);
++  }
++  const int64_t output_idx =
++      ((int64_t)n * H * W + (H - 1 - yi) * W + (W - 1 - xi)) *
++      faces_per_pixel;
++  BubbleSort(q, q_size);
++  for (int k = 0; k < q_size; ++k) {
++    const Pixel current = q[k];
++    indices_ptr[output_idx + k] = current.idx;
++    z_ptr[output_idx + k] = current.z;
++    dist_ptr[output_idx + k] = current.dist;
++    bary_ptr[(output_idx + k) * 3 + 0] = current.bary.x;
++    bary_ptr[(output_idx + k) * 3 + 1] = current.bary.y;
++    bary_ptr[(output_idx + k) * 3 + 2] = current.bary.z;
++  }
++}
++
++} // namespace
++
++// ****************************************************************************
++// *                          NAIVE RASTERIZATION                             *
++// ****************************************************************************
++std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
++RasterizeMeshesNaiveXpu(
++    const at::Tensor& face_verts,
++    const at::Tensor& mesh_to_faces_packed_first_idx,
++    const at::Tensor& num_faces_per_mesh,
++  const torch::Tensor& clipped_faces_neighbor_idx,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int num_closest,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces) {
++  TORCH_CHECK(
++      face_verts.ndimension() == 3 && face_verts.size(1) == 3 &&
++          face_verts.size(2) == 3,
++      "face_verts must have dimensions (num_faces, 3, 3)");
++  TORCH_CHECK(
++      face_verts.scalar_type() == at::kFloat,
++      "face_verts must have dtype float32 on XPU");
++  TORCH_CHECK(
++      num_closest >= 0 && num_closest <= kMaxPointsPerPixel,
++      "num_closest must be in [0, ",
++      kMaxPointsPerPixel,
++      "]");
++  TORCH_CHECK(
++      mesh_to_faces_packed_first_idx.device() == face_verts.device() &&
++          num_faces_per_mesh.device() == face_verts.device() &&
++          clipped_faces_neighbor_idx.device() == face_verts.device(),
++      "RasterizeMeshesNaiveXpu expects all inputs on the same XPU");
++
++  c10::DeviceGuard device_guard(face_verts.device());
++  auto stream = c10::xpu::getCurrentXPUStream();
++
++  const int N = num_faces_per_mesh.size(0);
++  const int H = std::get<0>(image_size);
++  const int W = std::get<1>(image_size);
++  const int K = num_closest;
++
++  TORCH_CHECK(
++      num_faces_per_mesh.size(0) == mesh_to_faces_packed_first_idx.size(0),
++      "num_faces_per_mesh and mesh_to_faces_packed_first_idx must have the same length");
++  TORCH_CHECK(
++      clipped_faces_neighbor_idx.size(0) == face_verts.size(0),
++      "clipped_faces_neighbor_idx must have one entry per face");
++
++  auto long_opts = num_faces_per_mesh.options().dtype(at::kLong);
++  auto float_opts = face_verts.options().dtype(at::kFloat);
++
++  at::Tensor face_idxs = at::full({N, H, W, K}, -1, long_opts);
++  at::Tensor zbuf = at::full({N, H, W, K}, -1, float_opts);
++  at::Tensor pix_dists = at::full({N, H, W, K}, -1, float_opts);
++  at::Tensor bary = at::full({N, H, W, K, 3}, -1, float_opts);
++
++  if (face_idxs.numel() == 0) {
++    return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
++  }
++
++  const int64_t pixel_count = N * H * W;
++  auto face_verts_contiguous = face_verts.contiguous();
++  auto mesh_to_face_first_idx_contiguous = mesh_to_faces_packed_first_idx.contiguous();
++  auto num_faces_per_mesh_contiguous = num_faces_per_mesh.contiguous();
++  auto clipped_faces_neighbor_idx_contiguous = clipped_faces_neighbor_idx.contiguous();
++
++  const float* face_verts_ptr = face_verts_contiguous.data_ptr<float>();
++  const int64_t* mesh_to_face_first_idx_ptr = 
++      mesh_to_face_first_idx_contiguous.data_ptr<int64_t>();
++  const int64_t* num_faces_per_mesh_ptr =
++      num_faces_per_mesh_contiguous.data_ptr<int64_t>();
++  const int64_t* clipped_faces_neighbor_idx_ptr =
++      clipped_faces_neighbor_idx_contiguous.data_ptr<int64_t>();
++  int64_t* face_idxs_ptr = face_idxs.data_ptr<int64_t>();
++  float* zbuf_ptr = zbuf.data_ptr<float>();
++  float* pix_dists_ptr = pix_dists.data_ptr<float>();
++  float* bary_ptr = bary.data_ptr<float>();
++
++  stream.queue().parallel_for<RasterizeMeshesNaiveXpuKernel>(
++      sycl::range<1>(pixel_count),
++      [=](sycl::id<1> item) {
++        RasterizeMeshesNaiveXpuKernelBody(
++            item[0],
++            face_verts_ptr,
++            mesh_to_face_first_idx_ptr,
++            num_faces_per_mesh_ptr,
++            clipped_faces_neighbor_idx_ptr,
++            face_idxs_ptr,
++            zbuf_ptr,
++            pix_dists_ptr,
++            bary_ptr,
++            blur_radius,
++            perspective_correct,
++            clip_barycentric_coords,
++            cull_backfaces,
++            H,
++            W,
++            K);
++      });
++
++  return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
++}
++
++// ****************************************************************************
++// *                            BACKWARD PASS                                 *
++// ****************************************************************************
++at::Tensor RasterizeMeshesBackwardXpu(
++  const at::Tensor& face_verts,
++  const at::Tensor& pix_to_face,
++  const at::Tensor& grad_zbuf,
++  const at::Tensor& grad_bary,
++  const at::Tensor& grad_dists,
++  const bool perspective_correct,
++  const bool clip_barycentric_coords) {
++    TORCH_CHECK(
++      face_verts.dim() == 3 && face_verts.size(1) == 3 &&
++        face_verts.size(2) == 3 && face_verts.scalar_type() == at::kFloat,
++      "face_verts must have dimensions (num_faces, 3, 3)");
++    TORCH_CHECK(
++      pix_to_face.dim() == 4 && pix_to_face.scalar_type() == at::kLong,
++      "pix_to_face must have four dimensions and dtype int64");
++    TORCH_CHECK(
++      face_verts.device().is_xpu() &&
++        pix_to_face.device() == face_verts.device() &&
++        grad_zbuf.device() == face_verts.device() &&
++        grad_bary.device() == face_verts.device() &&
++        grad_dists.device() == face_verts.device(),
++      "RasterizeMeshesBackwardXpu expects all inputs on the same XPU");
++    TORCH_CHECK(
++      grad_zbuf.scalar_type() == face_verts.scalar_type() &&
++        grad_bary.scalar_type() == face_verts.scalar_type() &&
++        grad_dists.scalar_type() == face_verts.scalar_type(),
++      "face_verts and gradient tensors must have the same dtype");
++
++    c10::DeviceGuard device_guard(face_verts.device());
++    auto stream = c10::xpu::getCurrentXPUStream();
++
++    const int F = face_verts.size(0);
++    const int N = pix_to_face.size(0);
++    const int H = pix_to_face.size(1);
++    const int W = pix_to_face.size(2);
++    const int K = pix_to_face.size(3);
++    
++    auto grad_face_verts = at::zeros({F, 3, 3}, face_verts.options());
++    if (grad_face_verts.numel() == 0) {
++      return grad_face_verts;
++    }
++    const int64_t pixel_count = (int64_t)N * H * W;
++
++    at::globalContext().alertNotDeterministic("RasterizeMeshesBackwardXpu");
++    auto face_verts_contiguous = face_verts.contiguous();
++    auto pix_to_face_contiguous = pix_to_face.contiguous();
++    auto grad_zbuf_contiguous = grad_zbuf.contiguous();
++    auto grad_bary_contiguous = grad_bary.contiguous();
++    auto grad_dists_contiguous = grad_dists.contiguous();
++    const float* face_verts_ptr = face_verts_contiguous.data_ptr<float>();
++    const int64_t* pix_to_face_ptr =
++        pix_to_face_contiguous.data_ptr<int64_t>();
++    const float* grad_zbuf_ptr = grad_zbuf_contiguous.data_ptr<float>();
++    const float* grad_bary_ptr = grad_bary_contiguous.data_ptr<float>();
++    const float* grad_dists_ptr = grad_dists_contiguous.data_ptr<float>();
++    float* grad_face_verts_ptr = grad_face_verts.data_ptr<float>();
++
++    stream.queue().parallel_for<RasterizeMeshesBackwardXpuKernel>(
++      sycl::range<1>(pixel_count),
++      [=](sycl::id<1> item) {
++        RasterizeMeshesBackwardXpuKernelBody(
++            item[0],
++            face_verts_ptr,
++            pix_to_face_ptr,
++            grad_zbuf_ptr,
++            grad_bary_ptr,
++            grad_dists_ptr,
++            grad_face_verts_ptr,
++            perspective_correct,
++            clip_barycentric_coords,
++            H,
++            W,
++            K);
++      });
++    return grad_face_verts;
++  }
++
++// ****************************************************************************
++// *                            FINE RASTERIZATION                            *
++// ****************************************************************************
++std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
++RasterizeMeshesFineXpu(
++    const torch::Tensor& face_verts,
++    const torch::Tensor& bin_faces,
++    const torch::Tensor& clipped_faces_neighbor_idx,
++    const std::tuple<int, int> image_size,
++    const float blur_radius,
++    const int bin_size,
++    const int faces_per_pixel,
++    const bool perspective_correct,
++    const bool clip_barycentric_coords,
++    const bool cull_backfaces) {
++  TORCH_CHECK(
++      face_verts.dim() == 3 && face_verts.size(1) == 3 &&
++          face_verts.size(2) == 3 && face_verts.scalar_type() == at::kFloat,
++      "face_verts must have dimensions (num_faces, 3, 3) and dtype float32");
++  TORCH_CHECK(
++      bin_faces.dim() == 4 && bin_faces.scalar_type() == at::kInt,
++      "bin_faces must have four dimensions and dtype int32");
++  TORCH_CHECK(
++      faces_per_pixel >= 0 && faces_per_pixel <= kMaxPointsPerPixel,
++      "faces_per_pixel must be in [0, ", kMaxPointsPerPixel, "]");
++  TORCH_CHECK(bin_size > 0, "bin_size must be positive");
++  TORCH_CHECK(
++      bin_faces.device() == face_verts.device() &&
++          clipped_faces_neighbor_idx.device() == face_verts.device(),
++      "RasterizeMeshesFineXpu expects all inputs on the same XPU");
++  TORCH_CHECK(
++      clipped_faces_neighbor_idx.numel() == face_verts.size(0),
++      "clipped_faces_neighbor_idx must have one entry per face");
++
++  c10::DeviceGuard device_guard(face_verts.device());
++  auto stream = c10::xpu::getCurrentXPUStream();
++
++  const int N = bin_faces.size(0);
++  const int BH = bin_faces.size(1);
++  const int BW = bin_faces.size(2);
++  const int M = bin_faces.size(3);
++  const int K = faces_per_pixel;
++
++  const int H = std::get<0>(image_size);
++  const int W = std::get<1>(image_size);
++
++  auto long_opts = bin_faces.options().dtype(at::kLong);
++  auto float_opts = face_verts.options().dtype(at::kFloat);
++
++  auto face_idxs = at::full({N, H, W, K}, -1, long_opts);
++  auto zbuf = at::full({N, H, W, K}, -1, float_opts);
++  auto pix_dists = at::full({N, H, W, K}, -1, float_opts);
++  auto bary = at::full({N, H, W, K, 3}, -1, float_opts);
++
++  if (face_idxs.numel() == 0) {
++    return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
++  }
++  
++  const int64_t pixel_count = N * BH * BW * bin_size * bin_size;
++
++  auto verts = face_verts.contiguous();
++  auto bins = bin_faces.contiguous();
++  auto neighbors = clipped_faces_neighbor_idx.contiguous();
++  const float* verts_ptr = verts.data_ptr<float>();
++  const int32_t* bins_ptr = bins.data_ptr<int32_t>();
++  const int64_t* neighbor_ptr = neighbors.data_ptr<int64_t>();
++  int64_t* indices_ptr = face_idxs.data_ptr<int64_t>();
++  float* z_ptr = zbuf.data_ptr<float>();
++  float* dist_ptr = pix_dists.data_ptr<float>();
++  float* bary_ptr = bary.data_ptr<float>();
++
++  stream.queue().parallel_for<RasterizeMeshesFineXpuKernel>(
++      sycl::range<1>(pixel_count),
++      [=](sycl::id<1> item) {
++        RasterizeMeshesFineXpuKernelBody(
++            item[0],
++            verts_ptr,
++            bins_ptr,
++            neighbor_ptr,
++            indices_ptr,
++            z_ptr,
++            dist_ptr,
++            bary_ptr,
++            blur_radius,
++            bin_size,
++            faces_per_pixel,
++            perspective_correct,
++            clip_barycentric_coords,
++            cull_backfaces,
++            BH,
++            BW,
++            M,
++            H,
++            W);
++      });
++
++  return std::make_tuple(face_idxs, zbuf, bary, pix_dists);
++}
+\ No newline at end of file
+diff --git a/pytorch3d/csrc/rasterize_points/rasterization_utils_sycl.h b/pytorch3d/csrc/rasterize_points/rasterization_utils_sycl.h
+new file mode 100644
+index 00000000..0b357fbf
+--- /dev/null
++++ b/pytorch3d/csrc/rasterize_points/rasterization_utils_sycl.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <sycl/sycl.hpp>
++
++namespace pytorch3d {
++namespace rasterization_utils_sycl {
++
++  
++  inline float NonSquareNdcRange(const int S1, const int S2) {
++    float range = 2.0f;
++    if (S1 > S2) {
++      range = (S1 * range) / S2;
++    }
++  return range;
++}
++
++inline float PixToNonSquareNdc(const int i, const int S1, const int S2) {
++  const float range = NonSquareNdcRange(S1, S2);
++  const float offset = range / 2.0f;
++  // Explicit double cast required for SYCL to align with CUDA behavior
++  // Without it, will fail test_simple_xpu_naive and test_simple_xpu_binned
++  // in tests/test_rasterize_meshes.py
++  const float numerator = range * i + offset;
++  const float quotient = static_cast<float>(
++      static_cast<double>(numerator) / static_cast<double>(S1));
++  return -offset + quotient;
++  }
++  
++  template <typename T>
++  inline void BubbleSort(T* arr, int n) {
++    for (int i = 0; i < n - 1; ++i) {
++      for (int j = 0; j < n - i - 1; ++j) {
++        if (arr[j + 1] < arr[j]) {
++          T temp = arr[j];
++          arr[j] = arr[j + 1];
++          arr[j + 1] = temp;
++        }
++      }
++    }
++  }
++  
++  const int32_t kMaxPointsPerPixel = 150;
++  
++  const int32_t kMaxItemsPerBin = 22;
++} // namespace rasterization_utils_sycl
++} // namespace pytorch3d
+\ No newline at end of file
+diff --git a/pytorch3d/csrc/utils/float_math_sycl.h b/pytorch3d/csrc/utils/float_math_sycl.h
+new file mode 100644
+index 00000000..f263b470
+--- /dev/null
++++ b/pytorch3d/csrc/utils/float_math_sycl.h
+@@ -0,0 +1,78 @@
++#pragma once
++
++#include "../pulsar/global.h"
++#include <sycl/sycl.hpp>
++
++namespace pytorch3d {
++namespace float_math_sycl {
++
++// Common functions and operators for float2.
++
++inline float2 operator+(const float2& a, const float2& b) {
++  return make_float2(a.x + b.x, a.y + b.y);
++}
++
++inline float2 operator-(const float2& a, const float2& b) {
++  return make_float2(a.x - b.x, a.y - b.y);
++}
++
++inline float2 operator/(const float2& a, const float2& b) {
++  return make_float2(a.x / b.x, a.y / b.y);
++}
++
++inline float2 operator/(const float2& a, const float scalar) {
++  return make_float2(a.x / scalar, a.y / scalar);
++}
++
++inline float2 operator*(const float2& a, const float2& b) {
++  return make_float2(a.x * b.x, a.y * b.y);
++}
++
++inline float2 operator*(const float scalar, const float2& vector) {
++  return make_float2(scalar * vector.x, scalar * vector.y);
++}
++
++inline float FloatMin3(const float a, const float b, const float c) {
++  return sycl::fmin(a, sycl::fmin(b, c));
++}
++
++inline float FloatMax3(const float a, const float b, const float c) {
++  return sycl::fmax(a, sycl::fmax(b, c));
++}
++
++inline float dot(const float2& a, const float2& b) {
++  return a.x * b.x + a.y * b.y;
++}
++
++// Common functions and operators for float3.
++
++inline float3 operator-(const float3& a, const float3& b) {
++  return make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
++}
++
++inline float3 operator+(const float3& a, const float3& b) {
++  return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
++}
++
++inline float3 operator/(const float3& a, const float3& b) {
++  return make_float3(a.x / b.x, a.y / b.y, a.z / b.z);
++}
++
++inline float3 operator/(const float3& a, const float scalar) {
++  return make_float3(a.x / scalar, a.y / scalar, a.z / scalar);
++}
++
++inline float3 operator*(const float3& a, const float3& b) {
++  return make_float3(a.x * b.x, a.y * b.y, a.z * b.z);
++}
++
++inline float3 operator*(const float scalar, const float3& vector) {
++  return make_float3(scalar * vector.x, scalar * vector.y, scalar * vector.z);
++}
++
++inline float dot(const float3& a, const float3& b) {
++  return a.x * b.x + a.y * b.y + a.z * b.z;
++}
++
++} // namespace float_math_sycl
++} // namespace pytorch3d
+\ No newline at end of file
+diff --git a/pytorch3d/csrc/utils/geometry_utils_sycl.h b/pytorch3d/csrc/utils/geometry_utils_sycl.h
+new file mode 100644
+index 00000000..9b6b1eb3
+--- /dev/null
++++ b/pytorch3d/csrc/utils/geometry_utils_sycl.h
+@@ -0,0 +1,296 @@
++#pragma once
++
++#include <oneapi/dpl/tuple>
++#include <sycl/sycl.hpp>
++#include "float_math_sycl.h"
++
++namespace pytorch3d {
++namespace geometry_utils_sycl {
++
++using namespace pytorch3d::float_math_sycl;
++
++constexpr double kEpsilon = 1e-8;
++
++inline float 
++EdgeFunctionForward(const float2& p, const float2& v0, const float2& v1) {
++  return (p.x - v0.x) * (v1.y - v0.y) - (p.y - v0.y) * (v1.x - v0.x);
++}
++
++inline oneapi::dpl::tuple<float2, float2, float2> EdgeFunctionBackward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float& grad_edge) {
++  const float2 dedge_dp = make_float2(v1.y - v0.y, v0.x - v1.x);
++  const float2 dedge_dv0 = make_float2(p.y - v1.y, v1.x - p.x);
++  const float2 dedge_dv1 = make_float2(v0.y - p.y, p.x - v0.x);
++  return oneapi::dpl::make_tuple(
++      grad_edge * dedge_dp, grad_edge * dedge_dv0, grad_edge * dedge_dv1);
++}
++
++inline float3 BarycentricCoordsForward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float2& v2) {
++  const float area = EdgeFunctionForward(v2, v0, v1) + kEpsilon;
++  const float w0 = EdgeFunctionForward(p, v1, v2) / area;
++  const float w1 = EdgeFunctionForward(p, v2, v0) / area;
++  const float w2 = EdgeFunctionForward(p, v0, v1) / area;
++  return make_float3(w0, w1, w2);
++}
++
++inline oneapi::dpl::tuple<float2, float2, float2, float2>
++BarycentricCoordsBackward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float2& v2,
++    const float3& grad_bary_upstream) {
++  const float area = EdgeFunctionForward(v2, v0, v1) + kEpsilon;
++  const float area2 = sycl::pow(area, 2.0f);
++  const float e0 = EdgeFunctionForward(p, v1, v2);
++  const float e1 = EdgeFunctionForward(p, v2, v0);
++  const float e2 = EdgeFunctionForward(p, v0, v1);
++
++  const float grad_w0 = grad_bary_upstream.x;
++  const float grad_w1 = grad_bary_upstream.y;
++  const float grad_w2 = grad_bary_upstream.z;
++
++  const float dw0_darea = -e0 / area2;
++  const float dw0_e0 = 1 / area;
++  const float dloss_d_w0area = grad_w0 * dw0_darea;
++  const float dloss_e0 = grad_w0 * dw0_e0;
++  auto de0_dv = EdgeFunctionBackward(p, v1, v2, dloss_e0);
++  auto dw0area_dv = EdgeFunctionBackward(v2, v0, v1, dloss_d_w0area);
++  const float2 dw0_p = oneapi::dpl::get<0>(de0_dv);
++  const float2 dw0_dv0 = oneapi::dpl::get<1>(dw0area_dv);
++  const float2 dw0_dv1 = oneapi::dpl::get<1>(de0_dv) + oneapi::dpl::get<2>(dw0area_dv);
++  const float2 dw0_dv2 = oneapi::dpl::get<2>(de0_dv) + oneapi::dpl::get<0>(dw0area_dv);
++
++  const float dw1_darea = -e1 / area2;
++  const float dw1_e1 = 1 / area;
++  const float dloss_d_w1area = grad_w1 * dw1_darea;
++  const float dloss_e1 = grad_w1 * dw1_e1;
++  auto de1_dv = EdgeFunctionBackward(p, v2, v0, dloss_e1);
++  auto dw1area_dv = EdgeFunctionBackward(v2, v0, v1, dloss_d_w1area);
++  const float2 dw1_p = oneapi::dpl::get<0>(de1_dv);
++  const float2 dw1_dv0 = oneapi::dpl::get<2>(de1_dv) + oneapi::dpl::get<1>(dw1area_dv);
++  const float2 dw1_dv1 = oneapi::dpl::get<2>(dw1area_dv);
++  const float2 dw1_dv2 = oneapi::dpl::get<1>(de1_dv) + oneapi::dpl::get<0>(dw1area_dv);
++
++  const float dw2_darea = -e2 / area2;
++  const float dw2_e2 = 1 / area;
++  const float dloss_d_w2area = grad_w2 * dw2_darea;
++  const float dloss_e2 = grad_w2 * dw2_e2;
++  auto de2_dv = EdgeFunctionBackward(p, v0, v1, dloss_e2);
++  auto dw2area_dv = EdgeFunctionBackward(v2, v0, v1, dloss_d_w2area);
++  const float2 dw2_p = oneapi::dpl::get<0>(de2_dv);
++  const float2 dw2_dv0 = oneapi::dpl::get<1>(de2_dv) + oneapi::dpl::get<1>(dw2area_dv);
++  const float2 dw2_dv1 = oneapi::dpl::get<2>(de2_dv) + oneapi::dpl::get<2>(dw2area_dv);
++  const float2 dw2_dv2 = oneapi::dpl::get<0>(dw2area_dv);
++
++  const float2 dbary_p = dw0_p + dw1_p + dw2_p;
++  const float2 dbary_dv0 = dw0_dv0 + dw1_dv0 + dw2_dv0;
++  const float2 dbary_dv1 = dw0_dv1 + dw1_dv1 + dw2_dv1;
++  const float2 dbary_dv2 = dw0_dv2 + dw1_dv2 + dw2_dv2;
++
++  return oneapi::dpl::make_tuple(dbary_p, dbary_dv0, dbary_dv1, dbary_dv2);
++}
++
++
++inline float3 BarycentricPerspectiveCorrectionForward(
++    const float3& bary,
++    const float z0,
++    const float z1,
++    const float z2) {
++  const float w0_top = bary.x * z1 * z2;
++  const float w1_top = z0 * bary.y * z2;
++  const float w2_top = z0 * z1 * bary.z;
++    const float denom = sycl::fmax(
++      w0_top + w1_top + w2_top, static_cast<float>(kEpsilon));
++  const float w0 = w0_top / denom;
++  const float w1 = w1_top / denom;
++  const float w2 = w2_top / denom;
++  return make_float3(w0, w1, w2);
++}
++
++inline oneapi::dpl::tuple<float3, float, float, float>
++BarycentricPerspectiveCorrectionBackward(
++    const float3& bary,
++    const float z0,
++    const float z1,
++    const float z2,
++    const float3& grad_out) {
++  const float w0_top = bary.x * z1 * z2;
++  const float w1_top = z0 * bary.y * z2;
++  const float w2_top = z0 * z1 * bary.z;
++  const float denom = sycl::fmax(
++      static_cast<double>(w0_top + w1_top + w2_top), kEpsilon);
++  
++  const float grad_denom_top =
++      -w0_top * grad_out.x - w1_top * grad_out.y - w2_top * grad_out.z;
++  const float grad_denom = grad_denom_top / (denom * denom);
++  const float grad_w0_top = grad_denom + grad_out.x / denom;
++  const float grad_w1_top = grad_denom + grad_out.y / denom;
++  const float grad_w2_top = grad_denom + grad_out.z / denom;
++  const float grad_bary_x = grad_w0_top * z1 * z2;
++  const float grad_bary_y = grad_w1_top * z0 * z2;
++  const float grad_bary_z = grad_w2_top * z0 * z1;
++  const float3 grad_bary = make_float3(grad_bary_x, grad_bary_y, grad_bary_z);
++  const float grad_z0 = grad_w1_top * bary.y * z2 + grad_w2_top * bary.z * z1;
++  const float grad_z1 = grad_w0_top * bary.x * z2 + grad_w2_top * bary.z * z0;
++  const float grad_z2 = grad_w0_top * bary.x * z1 + grad_w1_top * bary.y * z0;
++  return oneapi::dpl::make_tuple(grad_bary, grad_z0, grad_z1, grad_z2);
++}
++
++inline float3 BarycentricClipForward(const float3 bary) {
++  float3 w = make_float3(0.0f, 0.0f, 0.0f);
++  w.x = sycl::fmax(bary.x, 0.0f);
++  w.y = sycl::fmax(bary.y, 0.0f);
++  w.z = sycl::fmax(bary.z, 0.0f);
++  float w_sum = w.x + w.y + w.z;
++  w_sum = sycl::fmax(w_sum, 1e-5f);
++  w.x /= w_sum;
++  w.y /= w_sum;
++  w.z /= w_sum;
++
++  return w;
++}
++
++inline float3 BarycentricClipBackward(
++    const float3& bary,
++    const float3& grad_baryclip_upstream) {
++  float3 w = make_float3(0.0f, 0.0f, 0.0f);
++  
++  w.x = sycl::fmax(bary.x, 0.0f);
++  w.y = sycl::fmax(bary.y, 0.0f);
++  w.z = sycl::fmax(bary.z, 0.0f);
++  float w_sum = w.x + w.y + w.z;
++
++  float3 grad_bary = make_float3(1.0f, 1.0f, 1.0f);
++  float3 grad_clip = make_float3(1.0f, 1.0f, 1.0f);
++  float3 grad_sum = make_float3(1.0f, 1.0f, 1.0f);
++
++  float grad_sum_clip = 1.0f;
++  if (w_sum < 1e-5f) {
++    grad_sum_clip = 0.0f;
++    w_sum = 1e-5f;
++  }
++
++  if (bary.x < 0.0f) {
++    grad_clip.x = 0.0f;
++  }
++  if (bary.y < 0.0f) {
++    grad_clip.y = 0.0f;
++  }
++  if (bary.z < 0.0f) {
++    grad_clip.z = 0.0f;
++  }
++
++  grad_sum.x = -w.x / sycl::pow(w_sum, 2.0f) * grad_sum_clip;
++  grad_sum.y = -w.y / sycl::pow(w_sum, 2.0f) * grad_sum_clip;
++  grad_sum.z = -w.z / sycl::pow(w_sum, 2.0f) * grad_sum_clip;
++
++  grad_bary.x = grad_clip.x *
++      (grad_baryclip_upstream.x * (1.0f / w_sum + grad_sum.x) +
++       grad_baryclip_upstream.y * grad_sum.y +
++       grad_baryclip_upstream.z * grad_sum.z);
++
++  grad_bary.y = grad_clip.y *
++      (grad_baryclip_upstream.y * (1.0f / w_sum + grad_sum.y) +
++       grad_baryclip_upstream.x * grad_sum.x +
++       grad_baryclip_upstream.z * grad_sum.z);
++
++  grad_bary.z = grad_clip.z *
++      (grad_baryclip_upstream.z * (1.0f / w_sum + grad_sum.z) +
++       grad_baryclip_upstream.x * grad_sum.x +
++       grad_baryclip_upstream.y * grad_sum.y);
++
++  return grad_bary;
++}
++
++inline float
++PointLineDistanceForward(const float2& p, const float2& a, const float2& b) {
++  const float2 ba = b - a;
++  float l2 = dot(ba, ba);
++  float t = dot(ba, p - a) / l2;
++  if (l2 <= kEpsilon) {
++    return dot(p - b, p - b);
++  }
++  t = sycl::fmin(sycl::fmax(t, 0.0f), 1.0f);
++  const float2 p_proj = a + t * ba;
++  const float2 d = p_proj - p;
++  return dot(d, d);
++}
++
++inline oneapi::dpl::tuple<float2, float2, float2>
++PointLineDistanceBackward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float& grad_dist) {
++  const float2 v1v0 = v1 - v0;
++  const float2 pv0 = p - v0;
++  const float t_bot = dot(v1v0, v1v0);
++  const float t_top = dot(v1v0, pv0);
++  float tt = t_top / t_bot;
++  tt = sycl::fmin(sycl::fmax(tt, 0.0f), 1.0f);
++  const float2 p_proj = (1.0f - tt) * v0 + tt * v1;
++
++  const float2 grad_p = -1.0f * grad_dist * 2.0f * (p_proj - p);
++  const float2 grad_v0 = grad_dist * (1.0f - tt) * 2.0f * (p_proj - p);
++  const float2 grad_v1 = grad_dist * tt * 2.0f * (p_proj - p);
++
++  return oneapi::dpl::make_tuple(grad_p, grad_v0, grad_v1);
++}
++
++inline float PointTriangleDistanceForward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float2& v2) {
++  const float e01_dist = PointLineDistanceForward(p, v0, v1);
++  const float e02_dist = PointLineDistanceForward(p, v0, v2);
++  const float e12_dist = PointLineDistanceForward(p, v1, v2);
++  return sycl::fmin(sycl::fmin(e01_dist, e02_dist), e12_dist);
++}
++
++inline oneapi::dpl::tuple<float2, float2, float2, float2>
++PointTriangleDistanceBackward(
++    const float2& p,
++    const float2& v0,
++    const float2& v1,
++    const float2& v2,
++    const float grad_dist) {
++  const float e01_dist = PointLineDistanceForward(p, v0, v1);
++  const float e02_dist = PointLineDistanceForward(p, v0, v2);
++  const float e12_dist = PointLineDistanceForward(p, v1, v2);
++
++  float2 grad_p = make_float2(0.0f, 0.0f);
++  float2 grad_v0 = make_float2(0.0f, 0.0f);
++  float2 grad_v1 = make_float2(0.0f, 0.0f);
++  float2 grad_v2 = make_float2(0.0f, 0.0f);
++  
++  if (e01_dist <= e02_dist && e01_dist <= e12_dist) {
++    const auto grad_e01 = PointLineDistanceBackward(p, v0, v1, grad_dist);
++    grad_p = oneapi::dpl::get<0>(grad_e01);
++    grad_v0 = oneapi::dpl::get<1>(grad_e01);
++    grad_v1 = oneapi::dpl::get<2>(grad_e01);
++  } else if (e02_dist <= e01_dist && e02_dist <= e12_dist) {
++    const auto grad_e02 = PointLineDistanceBackward(p, v0, v2, grad_dist);
++    grad_p = oneapi::dpl::get<0>(grad_e02);
++    grad_v0 = oneapi::dpl::get<1>(grad_e02);
++    grad_v2 = oneapi::dpl::get<2>(grad_e02);
++  } else if (e12_dist <= e01_dist && e12_dist <= e02_dist) {
++    const auto grad_e12 = PointLineDistanceBackward(p, v1, v2, grad_dist);
++    grad_p = oneapi::dpl::get<0>(grad_e12);
++    grad_v1 = oneapi::dpl::get<1>(grad_e12);
++    grad_v2 = oneapi::dpl::get<2>(grad_e12);
++  }
++
++  return oneapi::dpl::make_tuple(grad_p, grad_v0, grad_v1, grad_v2);
++}
++
++} // namespace geometry_utils_sycl
++} // namespace pytorch3d
+\ No newline at end of file
+diff --git a/pytorch3d/csrc/utils/pytorch3d_cutils.h b/pytorch3d/csrc/utils/pytorch3d_cutils.h
+index 48d04546..a5fe890f 100644
+--- a/pytorch3d/csrc/utils/pytorch3d_cutils.h
++++ b/pytorch3d/csrc/utils/pytorch3d_cutils.h
+@@ -15,3 +15,8 @@
+ #define CHECK_CONTIGUOUS_CUDA(x) \
+   CHECK_CUDA(x);                 \
+   CHECK_CONTIGUOUS(x)
++#define CHECK_CPU(x)                    \
++  TORCH_CHECK(                          \
++      x.device().type() == torch::kCPU, \
++      "Cannot use CPU implementation: " #x " not on CPU.")
++#define CHECK_XPU(x) TORCH_CHECK(x.is_xpu(), #x " must be an XPU tensor.")
+diff --git a/setup.py b/setup.py
+index eddbddb4..48f341c0 100755
+--- a/setup.py
++++ b/setup.py
+@@ -47,12 +47,16 @@ def get_extensions():
+     extensions_dir = os.path.join(this_dir, "pytorch3d", "csrc")
+     sources = glob.glob(os.path.join(extensions_dir, "**", "*.cpp"), recursive=True)
+     source_cuda = glob.glob(os.path.join(extensions_dir, "**", "*.cu"), recursive=True)
++    source_sycl = glob.glob(os.path.join(extensions_dir, "**", "*.sycl"), recursive=True)
+     extension = CppExtension
+ 
+     extra_compile_args = {"cxx": ["-std=c++17"]}
+     define_macros = []
+     include_dirs = [extensions_dir]
+ 
++    # Intel XPU/SYCL support
++    is_xpu = torch.version.xpu is not None
++
+     force_cuda = os.getenv("FORCE_CUDA", "0") == "1"
+     force_no_cuda = os.getenv("PYTORCH3D_FORCE_NO_CUDA", "0") == "1"
+     if (
+@@ -110,6 +114,21 @@ def get_extensions():
+                     raise ValueError(msg)
+ 
+         extra_compile_args["nvcc"] = nvcc_args
++    elif is_xpu:
++        try:
++            from torch.utils.cpp_extension import SyclExtension
++        except ImportError:
++            # https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html
++            raise RuntimeError(
++                "This version of PyTorch does not provide SyclExtension."
++                "Please install PyTorch with XPU wheels."
++            )
++        extension = SyclExtension
++        sources += source_sycl
++        define_macros += [("WITH_XPU", None)]
++        extra_compile_args["cxx"] = ["-std=c++20"]
++        extra_compile_args["sycl"] = ["-std=c++20"]
++
+ 
+     sources = [os.path.join(extensions_dir, s) for s in sources]
+ 
+diff --git a/tests/test_rasterize_meshes.py b/tests/test_rasterize_meshes.py
+index 48738ca4..5fd73515 100644
+--- a/tests/test_rasterize_meshes.py
++++ b/tests/test_rasterize_meshes.py
+@@ -53,6 +53,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         self._test_simple_cpu_naive_instance()
+         torch.set_num_threads(n_threads)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_simple_cuda_naive(self):
+         device = get_random_cuda_device()
+         self._simple_triangle_raster(rasterize_meshes, device, bin_size=0)
+@@ -61,6 +62,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         self._test_perspective_correct(rasterize_meshes, device, bin_size=0)
+         self._test_back_face_culling(rasterize_meshes, device, bin_size=0)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_simple_cuda_binned(self):
+         device = get_random_cuda_device()
+         self._simple_triangle_raster(rasterize_meshes, device, bin_size=5)
+@@ -69,14 +71,90 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         self._test_perspective_correct(rasterize_meshes, device, bin_size=5)
+         self._test_back_face_culling(rasterize_meshes, device, bin_size=5)
+ 
+-    def test_python_vs_cpu_vs_cuda(self):
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_simple_xpu_naive(self):
++        device = torch.device("xpu")
++        self._simple_triangle_raster(rasterize_meshes, device, bin_size=0)
++        self._simple_blurry_raster(rasterize_meshes, device, bin_size=0)
++        self._test_behind_camera(rasterize_meshes, device, bin_size=0)
++        self._test_perspective_correct(rasterize_meshes, device, bin_size=0)
++        self._test_back_face_culling(rasterize_meshes, device, bin_size=0)
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_simple_xpu_binned(self):
++        device = torch.device("xpu")
++        self._simple_triangle_raster(rasterize_meshes, device, bin_size=5)
++        self._simple_blurry_raster(rasterize_meshes, device, bin_size=5)
++        self._test_behind_camera(rasterize_meshes, device, bin_size=5)
++        self._test_perspective_correct(rasterize_meshes, device, bin_size=5)
++        self._test_back_face_culling(rasterize_meshes, device, bin_size=5)
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_cpu_vs_xpu_naive(self):
+         torch.manual_seed(231)
++        image_size = 64
++        radius = 0.1**2
++        faces_per_pixel = 3
+         device = torch.device("cpu")
++        meshes_cpu = ico_sphere(0, device)
++        verts1, faces1 = meshes_cpu.get_mesh_verts_faces(0)
++        verts1.requires_grad = True
++        meshes_cpu = Meshes(verts=[verts1], faces=[faces1])
++
++        device = torch.device("xpu")
++        meshes_xpu = ico_sphere(0, device)
++        verts2, faces2 = meshes_xpu.get_mesh_verts_faces(0)
++        verts2.requires_grad = True
++        meshes_xpu = Meshes(verts=[verts2], faces=[faces2])
++
++        barycentric_clip = True
++        args_cpu = (
++            meshes_cpu,
++            image_size,
++            radius,
++            faces_per_pixel,
++            None,
++            None,
++            False,
++            barycentric_clip,
++            False,
++        )
++        args_xpu = (
++            meshes_xpu,
++            image_size,
++            radius,
++            faces_per_pixel,
++            0,
++            0,
++            False,
++            barycentric_clip,
++            False,
++        )
++        self._compare_impls(
++            rasterize_meshes,
++            rasterize_meshes,
++            args_cpu,
++            args_xpu,
++            verts1,
++            verts2,
++            compare_grads=True,
++        )
++
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
++    def test_python_vs_cpu_vs_cuda(self):
++        self._test_python_vs_cpu_vs_device(get_random_cuda_device())
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_python_vs_cpu_vs_xpu(self):
++        self._test_python_vs_cpu_vs_device(torch.device("xpu"))
++
++    def _test_python_vs_cpu_vs_device(self, device):
++        torch.manual_seed(231)
+         image_size = 32
+         blur_radius = 0.1**2
+         faces_per_pixel = 3
+ 
+-        for d in ["cpu", get_random_cuda_device()]:
++        for d in ["cpu", device]:
+             device = torch.device(d)
+             compare_grads = True
+             # Mesh with a single face.
+@@ -171,6 +249,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+                 compare_grads=compare_grads,
+             )
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_cpu_vs_cuda_naive(self):
+         """
+         Compare naive versions of cuda and cpp
+@@ -228,10 +307,33 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+     def test_coarse_cpu(self):
+         return self._test_coarse_rasterize(torch.device("cpu"))
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_coarse_cuda(self):
+         return self._test_coarse_rasterize(get_random_cuda_device())
+ 
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_coarse_xpu(self):
++        return self._test_coarse_rasterize(torch.device("xpu"))
++
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_cpp_vs_cuda_naive_vs_cuda_binned(self):
++        self._test_cpp_vs_device_naive_vs_binned(get_random_cuda_device())
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_cpp_vs_xpu_naive_vs_xpu_binned(self):
++        self._test_cpp_vs_device_naive_vs_binned(torch.device("xpu"))
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_xpu_rectangular_binned_matches_naive(self):
++        device = torch.device("xpu")
++        for image_size in [(32, 64), (64, 32)]:
++            meshes = ico_sphere(0, device=device)
++            naive = rasterize_meshes(meshes, image_size=image_size, bin_size=0)
++            binned = rasterize_meshes(meshes, image_size=image_size, bin_size=16)
++            for naive_tensor, binned_tensor in zip(naive, binned):
++                self.assertClose(naive_tensor, binned_tensor)
++
++    def _test_cpp_vs_device_naive_vs_binned(self, device):
+         # Make sure that the backward pass runs for all pathways
+         image_size = 64  # test is too slow for very large images.
+         N = 1
+@@ -242,8 +344,8 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         grad_dist = torch.randn(N, image_size, image_size, faces_per_pixel)
+         grad_bary = torch.randn(N, image_size, image_size, faces_per_pixel, 3)
+ 
+-        device = torch.device("cpu")
+-        meshes = ico_sphere(0, device)
++        device_cpu = torch.device("cpu")
++        meshes = ico_sphere(0, device_cpu)
+         verts, faces = meshes.get_mesh_verts_faces(0)
+         verts.requires_grad = True
+         meshes = Meshes(verts=[verts], faces=[faces])
+@@ -263,8 +365,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         dist1 = dist1.data.cpu().clone()
+         grad1 = verts.grad.data.cpu().clone()
+ 
+-        # Option II: CUDA, naive
+-        device = get_random_cuda_device()
++        # Option II: device, naive
+         meshes = ico_sphere(0, device)
+         verts, faces = meshes.get_mesh_verts_faces(0)
+         verts.requires_grad = True
+@@ -286,7 +387,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         dist2 = dist2.data.cpu().clone()
+         grad2 = verts.grad.data.cpu().clone()
+ 
+-        # Option III: CUDA, binned
++        # Option III: device, binned
+         meshes = ico_sphere(0, device)
+         verts, faces = meshes.get_mesh_verts_faces(0)
+         verts.requires_grad = True
+@@ -318,7 +419,15 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         self.assertClose(grad1, grad3, rtol=5e-3)
+         self.assertClose(grad2, grad3, rtol=5e-3)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_compare_coarse_cpu_vs_cuda(self):
++        self._test_compare_coarse_cpu_vs_device(get_random_cuda_device())
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_compare_coarse_cpu_vs_xpu(self):
++        self._test_compare_coarse_cpu_vs_device(torch.device("xpu"))
++
++    def _test_compare_coarse_cpu_vs_device(self, device):
+         torch.manual_seed(231)
+         N = 1
+         image_size = (512, 512)
+@@ -326,9 +435,7 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         bin_size = 32
+         max_faces_per_bin = 20
+ 
+-        device = torch.device("cpu")
+-
+-        meshes = ico_sphere(2, device)
++        meshes = ico_sphere(2, torch.device("cpu"))
+         faces = meshes.faces_packed()
+         verts = meshes.verts_packed()
+         faces_verts = verts[faces]
+@@ -344,7 +451,6 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+             bin_size,
+             max_faces_per_bin,
+         )
+-        device = get_random_cuda_device()
+         meshes = meshes.clone().to(device)
+ 
+         faces = meshes.faces_packed()
+@@ -393,22 +499,45 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         args = ()
+         self._compare_impls(fn1, fn2, args, args, verts1, verts2, compare_grads=True)
+ 
+-    def test_cpp_vs_cuda_bary_clip(self):
++    def _test_cpp_vs_device(self, device, kwargs):
+         meshes = ico_sphere(2, device=torch.device("cpu"))
+         verts1, faces1 = meshes.get_mesh_verts_faces(0)
+         verts1.requires_grad = True
+         meshes1 = Meshes(verts=[verts1], faces=[faces1])
+-        device = get_random_cuda_device()
+         verts2 = verts1.detach().to(device).requires_grad_(True)
+         faces2 = faces1.detach().clone().to(device)
+         meshes2 = Meshes(verts=[verts2], faces=[faces2])
+ 
+-        kwargs = {"image_size": 64, "clip_barycentric_coords": True}
+         fn1 = functools.partial(rasterize_meshes, meshes1, **kwargs)
+         fn2 = functools.partial(rasterize_meshes, meshes2, bin_size=0, **kwargs)
+         args = ()
+         self._compare_impls(fn1, fn2, args, args, verts1, verts2, compare_grads=True)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
++    def test_cpp_vs_cuda_bary_clip(self):
++        self._test_cpp_vs_device(
++            get_random_cuda_device(),
++            {"image_size": 64, "clip_barycentric_coords": True},
++        )
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_cpp_vs_xpu_bary_clip(self):
++        self._test_cpp_vs_device(
++            torch.device("xpu"),
++            {"image_size": 64, "clip_barycentric_coords": True},
++        )
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_cpp_vs_xpu_perspective_correct_bary_clip(self):
++        self._test_cpp_vs_device(
++            torch.device("xpu"),
++            {
++                "image_size": 64,
++                "perspective_correct": True,
++                "clip_barycentric_coords": True,
++            },
++        )
++
+     def test_python_vs_cpp_perspective_correct(self):
+         torch.manual_seed(232)
+         N = 2
+@@ -426,24 +555,31 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         args = ()
+         self._compare_impls(fn1, fn2, args, args, verts1, verts2, compare_grads=True)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_cpp_vs_cuda_perspective_correct(self):
+-        meshes = ico_sphere(2, device=torch.device("cpu"))
+-        verts1, faces1 = meshes.get_mesh_verts_faces(0)
+-        verts1.requires_grad = True
+-        meshes1 = Meshes(verts=[verts1], faces=[faces1])
+-        device = get_random_cuda_device()
+-        verts2 = verts1.detach().to(device).requires_grad_(True)
+-        faces2 = faces1.detach().clone().to(device)
+-        meshes2 = Meshes(verts=[verts2], faces=[faces2])
++        self._test_cpp_vs_device(
++            get_random_cuda_device(),
++            {"image_size": 64, "perspective_correct": True},
++        )
+ 
+-        kwargs = {"image_size": 64, "perspective_correct": True}
+-        fn1 = functools.partial(rasterize_meshes, meshes1, **kwargs)
+-        fn2 = functools.partial(rasterize_meshes, meshes2, bin_size=0, **kwargs)
+-        args = ()
+-        self._compare_impls(fn1, fn2, args, args, verts1, verts2, compare_grads=True)
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_cpp_vs_xpu_perspective_correct(self):
++        self._test_cpp_vs_device(
++            torch.device("xpu"),
++            {"image_size": 64, "perspective_correct": True},
++        )
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_cuda_naive_vs_binned_perspective_correct(self):
+-        device = get_random_cuda_device()
++        self._test_device_naive_vs_binned_perspective_correct(
++            get_random_cuda_device()
++        )
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_xpu_naive_vs_binned_perspective_correct(self):
++        self._test_device_naive_vs_binned_perspective_correct(torch.device("xpu"))
++
++    def _test_device_naive_vs_binned_perspective_correct(self, device):
+         meshes = ico_sphere(2, device=device)
+         verts1, faces1 = meshes.get_mesh_verts_faces(0)
+         verts1.requires_grad = True
+@@ -1162,10 +1298,17 @@ class TestRasterizeMeshes(TestCaseMixin, unittest.TestCase):
+         bin_faces_same = (bin_faces.squeeze() == bin_faces_expected).all()
+         self.assertTrue(bin_faces_same.item() == 1)
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+     def test_order_of_ties(self):
++        self._test_order_of_ties(torch.device("cuda:0"))
++
++    @unittest.skipUnless(torch.xpu.is_available(), "XPU required")
++    def test_order_of_ties_xpu(self):
++        self._test_order_of_ties(torch.device("xpu"))
++
++    def _test_order_of_ties(self, device):
+         # Tied faces are rasterized in index order
+         # We rasterize a mesh with many faces.
+-        device = torch.device("cuda:0")
+         verts = -5 * torch.eye(3, dtype=torch.float32, device=device)[None]
+         faces = torch.arange(3, device=device, dtype=torch.int64).expand(1, 100, 3)
+         mesh = Meshes(verts=verts, faces=faces)

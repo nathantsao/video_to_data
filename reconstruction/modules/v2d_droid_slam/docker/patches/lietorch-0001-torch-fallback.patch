@@ -1,0 +1,393 @@
+diff --git a/lietorch/group_ops.py b/lietorch/group_ops.py
+index f2564c2..7d7f2a4 100644
+--- a/lietorch/group_ops.py
++++ b/lietorch/group_ops.py
+@@ -1,7 +1,14 @@
+-import lietorch_backends
+ import torch
+ import torch.nn.functional as F
+ 
++try:
++    import lietorch_backends
++    _USE_BACKENDS = True
++except ImportError:
++    # extension not built (LIETORCH_NO_EXT=1): pure-torch SE3 ops, autograd supplies gradients
++    from . import _torch_ops as lietorch_backends
++    _USE_BACKENDS = False
++
+ 
+ 
+ class GroupOp(torch.autograd.Function):
+@@ -66,6 +73,12 @@ class ToMatrix(GroupOp):
+     forward_op, backward_op = lietorch_backends.as_matrix, None
+ 
+ 
++if not _USE_BACKENDS:
++    # plain torch ops are differentiable by autograd; call them directly instead of via GroupOp
++    for _op in (Exp, Log, Inv, Mul, Adj, AdjT, Act3, Act4, Jinv, ToMatrix):
++        _op.apply = staticmethod(_op.forward_op)
++
++
+ 
+ 
+ ### conversion operations to/from Euclidean embeddings ###
+diff --git a/setup.py b/setup.py
+index c75903f..a74a074 100644
+--- a/setup.py
++++ b/setup.py
+@@ -4,13 +4,9 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ 
+ ROOT = os.path.dirname(os.path.abspath(__file__))
+ 
+-setup(
+-    name="lietorch",
+-    version="0.3",
+-    description="Lie Groups for PyTorch",
+-    author="Zachary Teed",
+-    packages=["lietorch"],
+-    ext_modules=[
++# LIETORCH_NO_EXT=1 installs the pure-Python package only (SE3 ops in lietorch/_torch_ops.py)
++NO_EXT = os.environ.get("LIETORCH_NO_EXT", "0") == "1"
++ext_modules = [] if NO_EXT else [
+         CUDAExtension("lietorch_backends", 
+             include_dirs=[
+                 os.path.join(ROOT, "lietorch/include"), 
+@@ -37,6 +33,14 @@ setup(
+                 "cxx": ["-O2"], 
+                 "nvcc": ["-O2"],
+             }),
+-    ],
++]
++
++setup(
++    name="lietorch",
++    version="0.3",
++    description="Lie Groups for PyTorch",
++    author="Zachary Teed",
++    packages=["lietorch"],
++    ext_modules=ext_modules,
+     cmdclass={ "build_ext": BuildExtension }
+ )
+diff --git a/lietorch/_torch_ops.py b/lietorch/_torch_ops.py
+new file mode 100644
+index 0000000..2f01b62
+--- /dev/null
++++ b/lietorch/_torch_ops.py
+@@ -0,0 +1,317 @@
++"""
++Pure-PyTorch SE3 group operations.
++
++Drop-in replacement for the compiled `lietorch_backends` ops, used when the
++extension is not built (LIETORCH_NO_EXT=1). Formulas mirror
++include/so3.h, include/se3.h and src/lietorch_cpu.cpp:
++
++    data layout    [t(3), q(4) with xyzw order]
++    tangent layout [tau(3), phi(3)]
++
++Gradients come from autograd, so no backward kernels are needed.
++Only SE3 (group_id 3) is implemented; other groups raise NotImplementedError.
++"""
++import math
++
++import torch
++
++
++SE3_GROUP_ID = 3
++EPS = 1e-6
++PI = math.pi
++
++
++def _check_group(group_id):
++    if group_id != SE3_GROUP_ID:
++        raise NotImplementedError(
++            "pure-torch lietorch path only implements SE3 (group_id 3), got group_id=%d" % group_id)
++
++
++def __getattr__(name):
++    # group_ops.py names the compiled backward kernels in its class bodies. Autograd
++    # differentiates the forward ops directly here, so these are never called.
++    if name.endswith("_backward"):
++        def _unused(*args, **kwargs):
++            raise NotImplementedError(
++                "%s is only available in the compiled lietorch_backends; "
++                "pure-torch ops use autograd" % name)
++        return _unused
++    raise AttributeError("module %r has no attribute %r" % (__name__, name))
++
++
++def _cross(a, b):
++    a, b = torch.broadcast_tensors(a, b)
++    ax, ay, az = a.unbind(-1)
++    bx, by, bz = b.unbind(-1)
++    return torch.stack([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx], dim=-1)
++
++
++def _hat(v):
++    x, y, z = v.unbind(-1)
++    zero = torch.zeros_like(x)
++    return torch.stack([
++        torch.stack([zero, -z, y], dim=-1),
++        torch.stack([z, zero, -x], dim=-1),
++        torch.stack([-y, x, zero], dim=-1)], dim=-2)
++
++
++def _quat_normalize(q):
++    return q / q.norm(dim=-1, keepdim=True)
++
++
++def _quat_mul(a, b):
++    """Hamilton product, xyzw layout (Eigen Quaternion operator*)."""
++    x1, y1, z1, w1 = a.unbind(-1)
++    x2, y2, z2, w2 = b.unbind(-1)
++    return torch.stack([
++        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
++        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
++        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
++        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2], dim=-1)
++
++
++def _quat_conj(q):
++    return torch.cat([-q[..., 0:3], q[..., 3:4]], dim=-1)
++
++
++def _rotate(q, p):
++    """SO3 action on a point (SO3::operator*(Point))."""
++    v = q[..., 0:3]
++    w = q[..., 3:4]
++    uv = _cross(v, p)
++    uv = uv + uv
++    return p + w * uv + _cross(v, uv)
++
++
++def _rot_matrix(q):
++    x, y, z, w = q.unbind(-1)
++    r00 = 1 - 2 * (y * y + z * z)
++    r01 = 2 * (x * y - z * w)
++    r02 = 2 * (x * z + y * w)
++    r10 = 2 * (x * y + z * w)
++    r11 = 1 - 2 * (x * x + z * z)
++    r12 = 2 * (y * z - x * w)
++    r20 = 2 * (x * z - y * w)
++    r21 = 2 * (y * z + x * w)
++    r22 = 1 - 2 * (x * x + y * y)
++    return torch.stack([
++        torch.stack([r00, r01, r02], dim=-1),
++        torch.stack([r10, r11, r12], dim=-1),
++        torch.stack([r20, r21, r22], dim=-1)], dim=-2)
++
++
++def _unpack(X):
++    """Split an SE3 data tensor; the quaternion is normalized as the SO3 constructor does."""
++    t = X[..., 0:3]
++    q = _quat_normalize(X[..., 3:7])
++    return t, q
++
++
++def _small_sq(theta2):
++    """Return (small mask, safe theta2) so that unselected branches stay finite."""
++    small = theta2 < EPS * EPS
++    return small, torch.where(small, torch.ones_like(theta2), theta2)
++
++
++def _eye3(like):
++    return torch.eye(3, dtype=like.dtype, device=like.device)
++
++
++def _so3_exp(phi):
++    theta2 = (phi * phi).sum(-1, keepdim=True)
++    small, theta2_s = _small_sq(theta2)
++    theta_s = theta2_s.sqrt()
++    half = 0.5 * theta_s
++    imag = torch.where(small,
++                       0.5 - theta2 / 48 + theta2 * theta2 / 3840,
++                       torch.sin(half) / theta_s)
++    real = torch.where(small,
++                       1 - theta2 / 8 + theta2 * theta2 / 384,
++                       torch.cos(half))
++    return _quat_normalize(torch.cat([imag * phi, real], dim=-1))
++
++
++def _so3_log(q):
++    v = q[..., 0:3]
++    w = q[..., 3:4]
++    n2 = (v * v).sum(-1, keepdim=True)
++    small, n2_s = _small_sq(n2)
++    n = n2_s.sqrt()
++
++    # small-vector branch (squared_n < EPS^2)
++    w_small = torch.where(small, w, torch.ones_like(w))
++    two_atan_small = 2 / w_small - (2.0 / 3.0) * n2 / (w_small * w_small * w_small)
++
++    # general branch
++    w_is_zero = w.abs() < EPS
++    w_s = torch.where(w_is_zero, torch.ones_like(w), w)
++    two_atan_atan = 2 * torch.atan(n / w_s) / n
++    sign = 2 * (w > 0).to(w.dtype) - 1
++    two_atan_pi = sign * PI / n
++    two_atan_big = torch.where(w_is_zero, two_atan_pi, two_atan_atan)
++
++    two_atan = torch.where(small, two_atan_small, two_atan_big)
++    return two_atan * v
++
++
++def _so3_left_jacobian(phi):
++    theta2 = (phi * phi).sum(-1, keepdim=True)
++    small, th2 = _small_sq(theta2)
++    th = th2.sqrt()
++    c1 = torch.where(small, 0.5 - theta2 / 24, (1 - torch.cos(th)) / th2)
++    c2 = torch.where(small, 1.0 / 6 - theta2 / 120, (th - torch.sin(th)) / (th2 * th))
++    Phi = _hat(phi)
++    return _eye3(phi) + c1.unsqueeze(-1) * Phi + c2.unsqueeze(-1) * (Phi @ Phi)
++
++
++def _so3_left_jacobian_inverse(phi):
++    theta2 = (phi * phi).sum(-1, keepdim=True)
++    small, th2 = _small_sq(theta2)
++    th = th2.sqrt()
++    half = 0.5 * th
++    coef2 = torch.where(small,
++                        torch.full_like(theta2, 1.0 / 12),
++                        (1 - th * torch.cos(half) / (2 * torch.sin(half))) / th2)
++    Phi = _hat(phi)
++    return _eye3(phi) - 0.5 * Phi + coef2.unsqueeze(-1) * (Phi @ Phi)
++
++
++def _se3_calc_Q(tau, phi):
++    Tau = _hat(tau)
++    Phi = _hat(phi)
++    theta2 = (phi * phi).sum(-1, keepdim=True)
++    small, th2 = _small_sq(theta2)
++    th = th2.sqrt()
++    c1 = torch.where(small, 1.0 / 6 - theta2 / 120,
++                     (th - torch.sin(th)) / (th2 * th))
++    c2 = torch.where(small, 1.0 / 24 - theta2 / 720,
++                     (th2 + 2 * torch.cos(th) - 2) / (2 * th2 * th2))
++    c3 = torch.where(small, 1.0 / 120 - theta2 / 2520,
++                     (2 * th - 3 * torch.sin(th) + th * torch.cos(th)) / (2 * th2 * th2 * th))
++    c1 = c1.unsqueeze(-1)
++    c2 = c2.unsqueeze(-1)
++    c3 = c3.unsqueeze(-1)
++    return (0.5 * Tau
++            + c1 * (Phi @ Tau + Tau @ Phi + Phi @ Tau @ Phi)
++            + c2 * (Phi @ Phi @ Tau + Tau @ Phi @ Phi - 3 * Phi @ Tau @ Phi)
++            + c3 * (Phi @ Tau @ Phi @ Phi + Phi @ Phi @ Tau @ Phi))
++
++
++def _se3_left_jacobian_inverse(tau, phi):
++    Jinv = _so3_left_jacobian_inverse(phi)
++    Q = _se3_calc_Q(tau, phi)
++    top = torch.cat([Jinv, -Jinv @ Q @ Jinv], dim=-1)
++    bottom = torch.cat([torch.zeros_like(Jinv), Jinv], dim=-1)
++    return torch.cat([top, bottom], dim=-2)
++
++
++def _se3_exp(a):
++    tau = a[..., 0:3]
++    phi = a[..., 3:6]
++    q = _so3_exp(phi)
++    t = (_so3_left_jacobian(phi) @ tau.unsqueeze(-1)).squeeze(-1)
++    return torch.cat([t, q], dim=-1)
++
++
++def _se3_log(X):
++    t, q = _unpack(X)
++    phi = _so3_log(q)
++    Vinv = _so3_left_jacobian_inverse(phi)
++    tau = (Vinv @ t.unsqueeze(-1)).squeeze(-1)
++    return torch.cat([tau, phi], dim=-1)
++
++
++def _adj_matrix(t, q):
++    R = _rot_matrix(q)
++    tx = _hat(t)
++    top = torch.cat([R, tx @ R], dim=-1)
++    bottom = torch.cat([torch.zeros_like(R), R], dim=-1)
++    return torch.cat([top, bottom], dim=-2)
++
++
++# ---- ops with the same names and signatures as lietorch_backends ----
++
++def expm(group_id, a):
++    _check_group(group_id)
++    return _se3_exp(a)
++
++
++def logm(group_id, X):
++    _check_group(group_id)
++    return _se3_log(X)
++
++
++def inv(group_id, X):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    qi = _quat_conj(q)
++    ti = -_rotate(qi, t)
++    return torch.cat([ti, qi], dim=-1)
++
++
++def mul(group_id, X, Y):
++    _check_group(group_id)
++    tX, qX = _unpack(X)
++    tY, qY = _unpack(Y)
++    q = _quat_normalize(_quat_mul(qX, qY))
++    t = tX + _rotate(qX, tY)
++    return torch.cat([t, q], dim=-1)
++
++
++def adj(group_id, X, a):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    M = _adj_matrix(t, q)
++    return (M @ a.unsqueeze(-1)).squeeze(-1)
++
++
++def adjT(group_id, X, a):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    M = _adj_matrix(t, q)
++    return (M.transpose(-1, -2) @ a.unsqueeze(-1)).squeeze(-1)
++
++
++def act(group_id, X, p):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    return _rotate(q, p) + t
++
++
++def act4(group_id, X, p):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    xyz = p[..., 0:3]
++    w = p[..., 3:4]
++    return torch.cat([_rotate(q, xyz) + t * w, w], dim=-1)
++
++
++def Jinv(group_id, X, a):
++    _check_group(group_id)
++    xi = _se3_log(X)
++    J = _se3_left_jacobian_inverse(xi[..., 0:3], xi[..., 3:6])
++    return (J @ a.unsqueeze(-1)).squeeze(-1)
++
++
++def as_matrix(group_id, X):
++    _check_group(group_id)
++    t, q = _unpack(X)
++    R = _rot_matrix(q)
++    top = torch.cat([R, t.unsqueeze(-1)], dim=-1)
++    bottom = X.new_tensor([0.0, 0.0, 0.0, 1.0]).expand(X.shape[:-1] + (1, 4))
++    return torch.cat([top, bottom], dim=-2)
++
++
++def projector(group_id, X):
++    """7x7 orthogonal projector, as SE3::orthogonal_projector()."""
++    _check_group(group_id)
++    t, q = _unpack(X)
++    v = q[..., 0:3]
++    w = q[..., 3:4]
++    eye3 = _eye3(X)
++    P = X.new_zeros(X.shape[:-1] + (7, 7))
++    P[..., 0:3, 0:3] = eye3
++    P[..., 0:3, 3:6] = _hat(-t)
++    P[..., 3:6, 3:6] = 0.5 * (w.unsqueeze(-1) * eye3 + _hat(-v))
++    P[..., 6, 3:6] = 0.5 * (-v)
++    return P

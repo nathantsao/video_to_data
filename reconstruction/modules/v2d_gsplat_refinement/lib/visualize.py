@@ -47,6 +47,8 @@ import cv2
 import numpy as np
 import torch
 
+from v2d.common.device import get_device
+
 from .background import BackgroundGaussians, BackgroundPoseField
 from .gaussians import (
     FaceGaussians,
@@ -552,7 +554,7 @@ def _render(
     device: torch.device,
 ) -> np.ndarray:
     """Single rasterization call → RGB uint8 (H, W, 3)."""
-    from gsplat.rendering import rasterization
+    from .raster import rasterization
 
     frames = _build_per_frame_frames(
         modules, t, show_obj, show_hands, show_bg, static_bg,
@@ -624,7 +626,7 @@ def visualize(
     height: int | None = None,
     fps: float = 30.0,
 ) -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_device()
     print(f"[visualize] device = {device}")
 
     K_full, W_full, H_full = _load_K(intrinsics_path)

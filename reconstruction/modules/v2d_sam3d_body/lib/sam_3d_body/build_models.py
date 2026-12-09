@@ -2,12 +2,15 @@
 import os
 import torch
 
+from v2d.common.device import get_device
 from .models.meta_arch import SAM3DBody
 from .utils.config import get_config
 from .utils.checkpoint import load_state_dict
 
 
-def load_sam_3d_body(checkpoint_path: str = "", device: str = "cuda", mhr_path: str = ""):
+def load_sam_3d_body(checkpoint_path: str = "", device: str | None = None, mhr_path: str = ""):
+    if device is None:
+        device = get_device(module="sam3d_body")
     print("Loading SAM 3D Body model...")
     
     # Check the current directory, and if not present check the parent dir.

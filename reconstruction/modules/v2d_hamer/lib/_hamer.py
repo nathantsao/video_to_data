@@ -13,14 +13,40 @@ detectron2 for inference, so we keep that dep out of the image.
 
 from __future__ import annotations
 
+import contextlib
 import os
-from typing import Tuple
+from typing import Iterator, Tuple
 
 import numpy as np
 import torch
 
+from v2d.common.device import get_device
+
 _MODEL = None
 _CFG   = None
+
+
+@contextlib.contextmanager
+def trusted_checkpoint_loading() -> Iterator[None]:
+    """Default ``torch.load(weights_only=...)`` to False while loading the HaMeR checkpoint.
+
+    torch >= 2.6 defaults to ``weights_only=True``, which rejects the pickled
+    Lightning/yacs objects in ``hamer.ckpt``. The checkpoint comes from the
+    official HaMeR demo data. The override is scoped to model construction and
+    is a no-op on torch 2.5.
+    """
+    original = torch.load
+
+    def _load(*args, **kwargs):
+        if kwargs.get("weights_only") is None:
+            kwargs["weights_only"] = False
+        return original(*args, **kwargs)
+
+    torch.load = _load
+    try:
+        yield
+    finally:
+        torch.load = original
 
 
 def get_model(weights_dir: str) -> Tuple[object, object]:
@@ -44,10 +70,11 @@ def get_model(weights_dir: str) -> Tuple[object, object]:
         prev_cwd = os.getcwd()
         try:
             os.chdir(weights_dir)
-            _MODEL, _CFG = load_hamer(ckpt)
+            with trusted_checkpoint_loading():
+                _MODEL, _CFG = load_hamer(ckpt)
         finally:
             os.chdir(prev_cwd)
-        _MODEL = _MODEL.to("cuda").eval()
+        _MODEL = _MODEL.to(get_device()).eval()
     return _MODEL, _CFG
 
 
@@ -130,8 +157,9 @@ def run_hamer(
     # model sees a canonical right-oriented input.
     flip = not is_right
     patch, box_center, box_size = crop_for_hamer(image, cx, cy, size, cfg, flip=flip)
-    patch_t = torch.from_numpy(patch)[None].to("cuda")
-    right_t = torch.tensor([1 if is_right else 0], dtype=torch.float32, device="cuda")
+    device = get_device()
+    patch_t = torch.from_numpy(patch)[None].to(device)
+    right_t = torch.tensor([1 if is_right else 0], dtype=torch.float32, device=device)
     with torch.no_grad():
         out = model({"img": patch_t, "right": right_t})
 

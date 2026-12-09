@@ -13,7 +13,6 @@ import urllib.request
 from pathlib import Path
 
 from v2d.foundation_pose.lib.backends import (
-    DEFAULT_BACKEND,
     NVIDIA_TENSORRT,
     NVLABS_PYTORCH,
     SUPPORTED_BACKENDS,
@@ -124,7 +123,7 @@ def _download_nvlabs_pytorch(output_dir: str) -> None:
 
 def download_weights(
     output_dir: str,
-    backend: str = DEFAULT_BACKEND,
+    backend: str = NVIDIA_TENSORRT,
     *,
     accept_nvidia_model_eula: bool = False,
 ) -> None:
@@ -141,7 +140,7 @@ def download_weights(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Download FoundationPose weights")
     parser.add_argument("--output_dir", required=True)
-    parser.add_argument("--backend", choices=SUPPORTED_BACKENDS, default=DEFAULT_BACKEND)
+    parser.add_argument("--backend", choices=SUPPORTED_BACKENDS, default=NVIDIA_TENSORRT)
     parser.add_argument("--accept_nvidia_model_eula", action="store_true")
     args = parser.parse_args()
     download_weights(

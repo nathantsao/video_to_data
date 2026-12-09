@@ -8,13 +8,40 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from v2d.common.device import UnsupportedBackendError, resolve_backend
 from v2d.foundation_pose.lib.trt_engine import ensure_engines, runtime_manifest
 
 
 NVIDIA_TENSORRT = "nvidia_tensorrt"
 NVLABS_PYTORCH = "nvlabs_pytorch"
-DEFAULT_BACKEND = NVIDIA_TENSORRT
+AUTO_BACKEND = "auto"
+# "auto" resolves to TensorRT on CUDA (unchanged behaviour) and to the pure-PyTorch NVLabs
+# checkpoints everywhere else (Intel XPU, CPU), see backend_resolve().
+DEFAULT_BACKEND = AUTO_BACKEND
 SUPPORTED_BACKENDS = (NVIDIA_TENSORRT, NVLABS_PYTORCH)
+BACKEND_CHOICES = (AUTO_BACKEND, *SUPPORTED_BACKENDS)
+
+
+def backend_resolve(backend: str | None = DEFAULT_BACKEND) -> str:
+    """Resolve ``backend`` (``None``/``"auto"`` or an explicit name) to a concrete backend.
+
+    TensorRT only exists for CUDA, so forcing ``nvidia_tensorrt`` on XPU or CPU raises
+    ``UnsupportedBackendError`` instead of failing deep inside the TensorRT import.
+    """
+    device = resolve_backend()
+    if backend in (None, AUTO_BACKEND):
+        return NVIDIA_TENSORRT if device == "cuda" else NVLABS_PYTORCH
+    if backend not in SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"Unsupported FoundationPose backend {backend!r}; "
+            f"expected one of {BACKEND_CHOICES}"
+        )
+    if backend == NVIDIA_TENSORRT and device != "cuda":
+        raise UnsupportedBackendError(
+            f"FoundationPose backend {NVIDIA_TENSORRT!r} needs TensorRT and an NVIDIA GPU, but the "
+            f"selected device is {device!r}. Use backend={NVLABS_PYTORCH!r} (the default off CUDA)."
+        )
+    return backend
 
 
 @dataclass
@@ -35,14 +62,10 @@ def _nvlabs_weights_dir(weights_dir: str | os.PathLike[str]) -> Path:
 
 
 def create_predictor_backend(
-    backend: str = DEFAULT_BACKEND,
+    backend: str | None = DEFAULT_BACKEND,
     weights_dir: str | os.PathLike[str] = "",
 ) -> PredictorBackend:
-    if backend not in SUPPORTED_BACKENDS:
-        raise ValueError(
-            f"Unsupported FoundationPose backend {backend!r}; "
-            f"expected one of {SUPPORTED_BACKENDS}"
-        )
+    backend = backend_resolve(backend)
 
     if backend == NVIDIA_TENSORRT:
         engines = ensure_engines(weights_dir)

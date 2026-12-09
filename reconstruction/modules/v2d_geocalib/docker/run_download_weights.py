@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import os
+
+from v2d.docker.backend import PROXY_VARS
 from v2d.docker.container import run_in_container
 from v2d.geocalib.docker._config import IMAGE_NAME, MODULES_DIR
 
@@ -17,7 +20,7 @@ def run_download_weights(
         extra_args={"weights": weights},
         dev=dev,
         modules_dir=MODULES_DIR,
-        gpus=True,
+        env={name: os.environ[name] for name in PROXY_VARS if os.environ.get(name)},
     )
 
 

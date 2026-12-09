@@ -20,7 +20,9 @@ from scipy.spatial.transform import Rotation
 import torch
 import trimesh
 
+from v2d.common.device import empty_cache, get_device
 from v2d.mesh.lib.mesh import Mesh
+from v2d.rasterize.lib.rasterizer import rasterizer_create
 from v2d.mv.math.numpy_fn import xyz_to_uv, se3_from_rot_trans
 from v2d.foundation_pose.lib.backends import DEFAULT_BACKEND, create_predictor_backend
 
@@ -109,7 +111,6 @@ if _FP_DIR not in sys.path:
 
 from estimater import FoundationPose  # noqa: E402
 from Utils import set_seed  # noqa: E402
-import nvdiffrast.torch as dr  # noqa: E402
 
 
 @dataclass
@@ -155,7 +156,7 @@ class MultiViewTracker:
             scorer = predictor_backend.scorer
             refiner = predictor_backend.refiner
             self.runtime_info = predictor_backend.runtime_info
-            glctx = dr.RasterizeCudaContext()
+            glctx = rasterizer_create()
 
             tm = mesh.to_trimesh()
             to_origin, extents = trimesh.bounds.oriented_bounds(tm)
@@ -249,7 +250,7 @@ class MultiViewTracker:
                 # self.scores when the mask has <4 valid depth pixels.
                 scores = getattr(est, "scores", None)
                 fp_scores.append(float(scores[0].item()) if scores is not None else float("nan"))
-                torch.cuda.empty_cache()
+                empty_cache()
 
         visible_ratios = self._compute_visibility(raw_world_poses, masks, Ks, Ts)
         select_idx = visible_ratios > self.visible_ratio_cutoff_low
@@ -811,7 +812,7 @@ class MultiViewTracker:
                 recovery_world_poses[j] = Ts[j] @ cam_pose
                 scores = getattr(self._estimators[j], "scores", None)
                 fp_scores[j] = float(scores[0].item()) if scores is not None else float("nan")
-                torch.cuda.empty_cache()
+                empty_cache()
 
         visible_ratios = self._compute_visibility(recovery_world_poses, masks, Ks, Ts)
         select_idx = visible_ratios > self.recovery_visible_ratio_cutoff
@@ -888,7 +889,7 @@ class MultiViewTracker:
                 recovery_world_poses[j] = Ts[j] @ cam_pose
                 scores = getattr(self._estimators[j], "scores", None)
                 fp_scores[j] = float(scores[0].item()) if scores is not None else float("nan")
-                torch.cuda.empty_cache()
+                empty_cache()
 
         visible_ratios = self._compute_visibility(recovery_world_poses, masks, Ks, Ts)
         select_idx = (visible_ratios > self.recovery_visible_ratio_cutoff) & candidate_idx
@@ -1091,6 +1092,6 @@ class MultiViewTracker:
                 @ np.linalg.inv(est.get_tf_to_centered_mesh().cpu().numpy())
             )
             est.pose_last = torch.as_tensor(
-                pose_last, device="cuda", dtype=torch.float
+                pose_last, device=get_device(), dtype=torch.float
             ).reshape(1, 4, 4)
         self.pose_last = avg_pose

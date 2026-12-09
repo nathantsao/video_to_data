@@ -32,21 +32,38 @@ import cv2
 import numpy as np
 
 from v2d.common.datatypes import CameraIntrinsics, DepthImage
+from v2d.common.device import requested_backend
 from v2d.common.video import FrameSource, FrameWriter
-from v2d.foundation_stereo.lib.export_engine import ensure_engine
-from v2d.foundation_stereo.lib.trt_inference import (
-    FoundationStereoInference,
-    disparity_to_depth,
-)
+from v2d.foundation_stereo.lib.download_weights import ONNX_FILENAME
+from v2d.foundation_stereo.lib.stereo_utils import disparity_to_depth
 
-_inference: FoundationStereoInference | None = None
+_inference = None
 
 
-def _get_inference(model_dir: str) -> FoundationStereoInference:
+def _get_inference(model_dir: str):
+    """Return the process-wide inference engine.
+
+    ``V2D_DEVICE`` (or ``V2D_DEVICE_FOUNDATION_STEREO``) selects the backend:
+      - ``xpu`` / ``cpu``: OpenVINO CPU plugin (the GPU plugin returns wrong disparity on XPU)
+      - ``cuda`` / ``auto``: TensorRT engine (unchanged CUDA path)
+    """
     global _inference
     if _inference is None:
-        engine_path = ensure_engine(model_dir)
-        _inference = FoundationStereoInference(engine_path)
+        backend = requested_backend("foundation_stereo")
+        if backend in ("xpu", "cpu"):
+            from v2d.foundation_stereo.lib.ov_inference import FoundationStereoOpenVINOInference
+
+            _inference = FoundationStereoOpenVINOInference(
+                os.path.join(model_dir, ONNX_FILENAME),
+                device="CPU",
+                cache_dir=os.path.join(model_dir, "ov_cache"),
+            )
+        else:
+            from v2d.foundation_stereo.lib.export_engine import ensure_engine
+            from v2d.foundation_stereo.lib.trt_inference import FoundationStereoInference
+
+            engine_path = ensure_engine(model_dir)
+            _inference = FoundationStereoInference(engine_path)
     return _inference
 
 

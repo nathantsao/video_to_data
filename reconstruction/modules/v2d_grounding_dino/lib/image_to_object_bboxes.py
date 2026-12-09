@@ -21,6 +21,8 @@ from groundingdino.util.inference import load_model, predict
 from torchvision.ops import box_convert
 
 from v2d.common.datatypes import BoundingBox
+from v2d.common.device import get_device
+from ._xpu_compat import patch_group_norm
 from .image_list_to_object_bboxes import _preprocess_image
 
 _CHECKPOINT_URL = (
@@ -46,7 +48,8 @@ def _get_model(model_dir: str):
                 ["wget", "-q", "--show-progress", _CHECKPOINT_URL, "-O", model_path],
                 check=True,
             )
-        _model = load_model(config_path, model_path)
+        patch_group_norm()
+        _model = load_model(config_path, model_path, device=str(get_device()))
     return _model
 
 
@@ -73,6 +76,7 @@ def image_to_bboxes(
         caption=prompt,
         box_threshold=box_threshold,
         text_threshold=text_threshold,
+        device=str(get_device()),
     )
 
     boxes_xyxy = box_convert(boxes=boxes_cxcywh, in_fmt='cxcywh', out_fmt='xyxy')

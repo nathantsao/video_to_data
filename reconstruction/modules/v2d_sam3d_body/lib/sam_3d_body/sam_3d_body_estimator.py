@@ -18,9 +18,11 @@ from sam_3d_body.data.utils.prepare_batch import NoCollate, prepare_batch
 from sam_3d_body.utils import recursive_to
 from torch.utils.data import default_collate
 from torchvision.transforms import ToTensor
+import v2d.common.device as v2d_device
+from v2d.common.device import get_device
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_device(module="sam3d_body")
 
 
 class SAM3DBodyEstimator:
@@ -99,7 +101,7 @@ class SAM3DBodyEstimator:
         self.image_embeddings = None
         self.output = None
         self.prev_prompt = []
-        torch.cuda.empty_cache()
+        v2d_device.empty_cache(module="sam3d_body")
 
         if type(img) == str:
             img = load_image(img, backend="cv2", image_format="bgr")
@@ -162,7 +164,7 @@ class SAM3DBodyEstimator:
         batch = prepare_batch(img, self.transform, boxes, masks, masks_score)
 
         #################### Run model inference on an image ####################
-        batch = recursive_to(batch, "cuda")
+        batch = recursive_to(batch, self.device)
         self.model._initialize_batch(batch)
 
         # Handle camera intrinsics
@@ -368,7 +370,7 @@ class SAM3DBodyEstimator:
         img_ori = [NoCollate(img) for img in images]
 
         # Move tensor entries to GPU (skip the img_ori list entry).
-        batch = recursive_to(batch, "cuda")
+        batch = recursive_to(batch, self.device)
         batch["img_ori"] = img_ori
         self.model._initialize_batch(batch)
         batch["cam_int"] = batch["cam_int"].to(batch["img"])

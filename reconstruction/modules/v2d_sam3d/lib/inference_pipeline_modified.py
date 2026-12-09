@@ -12,6 +12,9 @@ import torchvision
 from loguru import logger
 from PIL import Image
 
+from v2d.common.device import autocast as device_autocast, compile_enabled
+from v2d.sam3d.lib._xpu_compat import seed_noise
+
 from pytorch3d.renderer import look_at_view_transform
 from pytorch3d.transforms import Transform3d
 
@@ -77,6 +80,9 @@ recursive_clone = recursive_fn_factory(torch.clone)
 def compile_wrapper(
     fn, *, mode="max-autotune", fullgraph=True, dynamic=False, name=None
 ):
+    if not compile_enabled(module="sam3d"):
+        # torch.compile is off on xpu/cpu unless V2D_COMPILE=1 (inductor-xpu is not validated here).
+        return fn
     compiled_fn = torch.compile(fn, mode=mode, fullgraph=fullgraph, dynamic=dynamic)
 
     def compiled_fn_wrapper(*args, **kwargs):
@@ -275,7 +281,7 @@ class InferencePipelinePointMap(InferencePipeline):
 
         if pointmap is None:
             with torch.no_grad():
-                with torch.autocast(device_type="cuda", dtype=self.dtype):
+                with device_autocast(self.dtype, module="sam3d"):
                     output = self.depth_model(loaded_image)
             pointmaps = output["pointmaps"]
             camera_convention_transform = (
@@ -425,6 +431,7 @@ class InferencePipelinePointMap(InferencePipeline):
             slat_input_dict = self.preprocess_image(image, self.slat_preprocessor)
             if seed is not None:
                 torch.manual_seed(seed)
+            seed_noise(seed)
             ss_return_dict = self.sample_sparse_structure(
                 ss_input_dict,
                 inference_steps=stage1_inference_steps,

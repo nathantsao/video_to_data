@@ -12,6 +12,7 @@ Usage:
 import argparse
 import os
 
+from v2d.docker.backend import host_flavor
 from v2d.rosbag.docker.run_rosbag_to_edex import run_rosbag_to_edex
 from v2d.mv.preprocess.docker.run_mv_preprocess import (
     resolve_calibration_camera_params_path,
@@ -41,6 +42,55 @@ MV_CONFIGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mv_co
 OBJECT_BBOX_SOURCE_MARKER = "object_bbox_source.txt"
 OBJECT_BBOX_SOURCE_GROUNDING_DINO = "grounding_dino"
 OBJECT_BBOX_SOURCE_MANUAL = "manual_labeled_bboxes"
+# Stages with no tensor compute (ROS bag parsing, geometry/IO). They run on CPU by design and are
+# excluded from the XPU build gate. Every other stage must have an XPU build.
+CPU_ONLY_STAGE_IMAGES = (
+    "v2d_rosbag",
+    "v2d_mv_preprocess",
+    "v2d_mv_postprocess",
+)
+XPU_STAGE_IMAGES = (
+    "v2d_face_detector",
+    "v2d_foundation_stereo",
+    "v2d_grounding_dino",
+    "v2d_sam2",
+    "v2d_foundation_pose",
+    "v2d_detectron2",
+    "v2d_sam3d_body",
+)
+
+
+def _has_xpu_build(image: str) -> bool:
+    """True when a stage has a dedicated Dockerfile.xpu, or a Dockerfile with a V2D_BACKEND xpu branch.
+
+    build_image() passes V2D_BACKEND=xpu and BASE_IMAGE=v2d_base:xpu to a plain Dockerfile on XPU hosts,
+    so the second form is wired for XPU builds.
+    """
+    docker_dir = os.path.join(RECON_DIR, "modules", image, "docker")
+    if os.path.isfile(os.path.join(docker_dir, "Dockerfile.xpu")):
+        return True
+    dockerfile = os.path.join(docker_dir, "Dockerfile")
+    if not os.path.isfile(dockerfile):
+        return False
+    with open(dockerfile, encoding="utf-8") as f:
+        return "ARG V2D_BACKEND" in f.read()
+
+
+def _apply_device(device: str | None, device_index: int | None) -> None:
+    """Export device flags for v2d.docker.backend and refuse XPU runs with unported stages."""
+    if device:
+        os.environ["V2D_DEVICE"] = device
+    if device_index is not None:
+        os.environ["V2D_DEVICE_INDEX"] = str(device_index)
+    if host_flavor() != "xpu":
+        return
+    missing = [image for image in XPU_STAGE_IMAGES if not _has_xpu_build(image)]
+    if missing:
+        raise RuntimeError(
+            "MV-HOI XPU run blocked: no XPU build (docker/Dockerfile.xpu or V2D_BACKEND branch) for "
+            + ", ".join(missing)
+            + ". See docs/xpu.md."
+        )
 
 
 def _find_pinned_mesh(mesh_dir: str) -> str:
@@ -69,7 +119,10 @@ def main(
     obj_mesh_path: str | None = None,
     dev: bool = False,
     extrinsics_camera_params_path: str | None = None,
+    device: str | None = None,
+    device_index: int | None = None,
 ):
+    _apply_device(device, device_index)
     calibration_camera_params_path = resolve_calibration_camera_params_path(
         calibration_camera_params_path,
         extrinsics_camera_params_path,
@@ -320,6 +373,10 @@ if __name__ == "__main__":
     parser.add_argument("--obj_mesh_path", type=str, required=True,
                         help="Path to object mesh file (for FoundationPose tracking)")
     parser.add_argument("--dev", action="store_true")
+    parser.add_argument("--device", choices=("auto", "xpu", "cuda", "cpu"), default=None,
+                        help="Accelerator backend for all containers (default: $V2D_DEVICE or auto-detect)")
+    parser.add_argument("--device_index", type=int, default=None,
+                        help="Accelerator index exposed to containers (ZE_AFFINITY_MASK on xpu, CUDA_VISIBLE_DEVICES on cuda)")
     args = parser.parse_args()
     if (
         args.calibration_camera_params_path is None
@@ -337,4 +394,6 @@ if __name__ == "__main__":
         extrinsics_camera_params_path=args.extrinsics_camera_params_path,
         obj_mesh_path=args.obj_mesh_path,
         dev=args.dev,
+        device=args.device,
+        device_index=args.device_index,
     )

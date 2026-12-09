@@ -16,15 +16,9 @@ import os
 def run_download(weights_dir: str) -> None:
     os.makedirs(weights_dir, exist_ok=True)
     print(f"  Downloading WiLoR weights → {weights_dir}/pretrained_models/")
-    from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import (
-        WiLorHandPose3dEstimationPipeline,
-    )
+    from v2d.wilor.lib._wilor import get_pipeline
 
-    import torch
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    _ = WiLorHandPose3dEstimationPipeline(
-        device=device, dtype=torch.float16, wilor_pretrained_dir=weights_dir,
-    )
+    get_pipeline(weights_dir)
     print(f"  Done.")
 
 

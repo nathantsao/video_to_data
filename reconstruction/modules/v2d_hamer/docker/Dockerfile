@@ -1,4 +1,6 @@
-FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel
+ARG BASE_IMAGE=pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel
+FROM ${BASE_IMAGE}
+ARG V2D_BACKEND=cuda
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYOPENGL_PLATFORM=egl
 WORKDIR /app
@@ -30,9 +32,11 @@ RUN pip install --no-cache-dir \
     scikit-image
 
 # manotorch and chumpy aren't on PyPI for Python 3.11 — pull from git.
-RUN pip install --no-cache-dir \
-    git+https://github.com/lixiny/manotorch.git \
-    git+https://github.com/mattloper/chumpy.git
+# chumpy's setup.py imports pip, which is missing from pip's isolated build env on the venv-based
+# XPU base image, so build it without isolation (setuptools/wheel installed explicitly).
+RUN pip install --no-cache-dir setuptools wheel && \
+    pip install --no-cache-dir --no-build-isolation git+https://github.com/mattloper/chumpy.git && \
+    pip install --no-cache-dir git+https://github.com/lixiny/manotorch.git
 
 # Install HaMeR (skip its detector deps — we drive crops from SAM2 masks).
 RUN pip install --no-deps -e /opt/hamer
@@ -45,3 +49,8 @@ RUN pip install -e /workspace/v2d_common \
 
 # Sanity-check imports at build time so a broken install fails the build.
 RUN python -c "from hamer.models import load_hamer; from hamer.datasets.utils import generate_image_patch_cv2; print('hamer imports OK')"
+
+# XPU builds must keep the XPU torch from the base image (PIP_CONSTRAINT guards the resolver).
+RUN if [ "$V2D_BACKEND" = "xpu" ]; then \
+        python -c "import torch; assert torch.__version__.endswith('+xpu'), torch.__version__"; \
+    fi

@@ -4,10 +4,12 @@ import torch
 import numpy as np
 from PIL import Image
 
+from v2d.common.device import autocast, get_device
+
 
 class HumanSegmentor:
-    def __init__(self, name="sam2", device="cuda", **kwargs):
-        self.device = device
+    def __init__(self, name="sam2", device=None, **kwargs):
+        self.device = device or str(get_device(module="sam3d_body"))
 
         if name == "sam2":
             print("########### Using human segmentor: SAM2...")
@@ -49,7 +51,7 @@ def load_sam3(device, path):
 
 
 def run_sam2(sam_predictor, img, boxes):
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with autocast(dtype=torch.bfloat16, module="sam3d_body"):
         sam_predictor.set_image(img)
         all_masks, all_scores = [], []
         for i in range(boxes.shape[0]):

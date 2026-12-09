@@ -9,7 +9,7 @@ name = "v2d-docker"
 version = "0.1.0"
 description = "Shared Docker container orchestration utilities for v2d modules"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["v2d-common"]
 
 [tool.setuptools]
 packages = ["v2d.docker"]

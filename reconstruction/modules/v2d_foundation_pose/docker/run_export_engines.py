@@ -3,10 +3,17 @@
 import os
 import subprocess
 
+from v2d.common.device import UnsupportedBackendError
+from v2d.docker.backend import docker_accelerator_args, image_ref, resolve_backend
 from v2d.foundation_pose.docker._config import IMAGE_NAME, MODULES_DIR
 
 
 def run_export_engines(weights_dir: str, force: bool = False, dev: bool = False) -> None:
+    if resolve_backend("foundation_pose") != "cuda":
+        raise UnsupportedBackendError(
+            "TensorRT engine export needs an NVIDIA GPU; on Intel XPU / CPU use the "
+            "'nvlabs_pytorch' backend, which needs no engines."
+        )
     weights_dir = os.path.abspath(weights_dir)
     if not os.path.isdir(weights_dir):
         raise FileNotFoundError(
@@ -17,8 +24,7 @@ def run_export_engines(weights_dir: str, force: bool = False, dev: bool = False)
         "docker",
         "run",
         "--rm",
-        "--gpus",
-        "all",
+        *docker_accelerator_args(IMAGE_NAME),
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "-e",
@@ -32,7 +38,7 @@ def run_export_engines(weights_dir: str, force: bool = False, dev: bool = False)
         "from v2d.foundation_pose.lib.trt_engine import ensure_engines; "
         f"print(ensure_engines('/data/weights', force={force!r}))"
     )
-    command += [IMAGE_NAME, "python", "-c", expression]
+    command += [image_ref(IMAGE_NAME), "python", "-c", expression]
     subprocess.run(command, check=True)
 
 

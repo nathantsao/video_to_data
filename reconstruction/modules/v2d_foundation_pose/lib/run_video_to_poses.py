@@ -16,7 +16,7 @@ from v2d.common.datatypes import CameraIntrinsics, DepthImage, Mask, Transform3d
 from v2d.common.datatypes import Image as V2dImage
 from v2d.mesh.lib.mesh import Mesh
 from v2d.foundation_pose.lib.foundation_pose_tracker import FoundationPoseTracker
-from v2d.foundation_pose.lib.backends import DEFAULT_BACKEND, SUPPORTED_BACKENDS
+from v2d.foundation_pose.lib.backends import BACKEND_CHOICES, DEFAULT_BACKEND
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -194,7 +194,7 @@ if __name__ == "__main__":
     parser.add_argument("--mesh_path", required=True)
     parser.add_argument("--poses_dir", required=True)
     parser.add_argument("--weights_dir", required=True)
-    parser.add_argument("--backend", choices=SUPPORTED_BACKENDS, default=DEFAULT_BACKEND)
+    parser.add_argument("--backend", choices=BACKEND_CHOICES, default=DEFAULT_BACKEND)
     parser.add_argument("--reference_frame", type=int, default=0)
     parser.add_argument("--target_width", type=int, default=None)
     parser.add_argument("--target_height", type=int, default=None)

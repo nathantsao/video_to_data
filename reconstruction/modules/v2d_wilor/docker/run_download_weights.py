@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import os
+
+from v2d.docker.backend import PROXY_VARS
 from v2d.docker.container import run_in_container
 from v2d.wilor.docker._config import IMAGE_NAME, MODULES_DIR
 
@@ -12,7 +15,9 @@ def run_download_weights(weights_dir: str, dev: bool = False) -> None:
         outputs={"weights_dir": weights_dir},
         dev=dev,
         modules_dir=MODULES_DIR,
-        gpus=True,
+        gpus=False,
+        # The download needs network access; docker run does not inherit the host proxy.
+        env={k: os.environ[k] for k in PROXY_VARS if os.environ.get(k)},
     )
 
 

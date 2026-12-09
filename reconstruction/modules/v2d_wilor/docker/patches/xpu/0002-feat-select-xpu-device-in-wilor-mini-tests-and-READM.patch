@@ -1,0 +1,80 @@
+From de753fe08f53ac3bad93628dbc22f8cdba498e26 Mon Sep 17 00:00:00 2001
+From: "Tsao, Nathan" <325940705+nathantsao@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:43:10 +0800
+Subject: [PATCH 2/2] feat: select xpu device in wilor-mini tests and README
+
+---
+ README.md               | 2 +-
+ tests/test_models.py    | 6 +++---
+ tests/test_pipelines.py | 4 ++--
+ 3 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/README.md b/README.md
+index 039b720..bb10b0c 100644
+--- a/README.md
++++ b/README.md
+@@ -12,7 +12,7 @@ Note: make sure you are using Python3.10
+ import torch
+ import cv2
+ from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import WiLorHandPose3dEstimationPipeline
+-device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+ dtype = torch.float16
+ 
+ pipe = WiLorHandPose3dEstimationPipeline(device=device, dtype=dtype)
+diff --git a/tests/test_models.py b/tests/test_models.py
+index 4513a74..0e792bf 100644
+--- a/tests/test_models.py
++++ b/tests/test_models.py
+@@ -15,7 +15,7 @@ def test_wilor_model():
+     import os
+     from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import WiLorHandPose3dEstimationPipeline
+ 
+-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++    device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+     dtype = torch.float16
+ 
+     pipe = WiLorHandPose3dEstimationPipeline(device=device, dtype=dtype, verbose=False)
+@@ -45,7 +45,7 @@ def test_vit_profiler():
+     mano_mean_path = os.path.join(wilor_pretrained_dir, "pretrained_models", "mano_mean_params.npz")
+     mano_model_path = os.path.join(wilor_pretrained_dir, "pretrained_models", "MANO_RIGHT.pkl")
+     model = vit(mano_mean_path=mano_mean_path, mano_model_path=mano_model_path)  # 假设你有一个名为 ViT 的模型
+-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++    device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+     dtype = torch.float16
+     data = torch.randn(2, 3, 256, 192).to(device, dtype=dtype)  # 示例输入，8是batch size
+     model.to(device, dtype=dtype)
+@@ -87,7 +87,7 @@ def test_wilor_profiler():
+     model = WiLor(mano_model_path=mano_model_path, mano_mean_path=mano_mean_path,
+                   focal_length=FOCAL_LENGTH,
+                   image_size=IMAGE_SIZE)
+-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++    device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+     dtype = torch.float16
+     data = torch.randn(2, 256, 256, 3).to(device, dtype=dtype)  # 示例输入，8是batch size
+     model.to(device, dtype=dtype)
+diff --git a/tests/test_pipelines.py b/tests/test_pipelines.py
+index 873104a..ef4cf77 100644
+--- a/tests/test_pipelines.py
++++ b/tests/test_pipelines.py
+@@ -296,7 +296,7 @@ def test_wilor_image_pipeline():
+     from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import WiLorHandPose3dEstimationPipeline
+ 
+     LIGHT_PURPLE = (0.25098039, 0.274117647, 0.65882353)
+-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++    device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+     dtype = torch.float16
+ 
+     pipe = WiLorHandPose3dEstimationPipeline(device=device, dtype=dtype, verbose=False)
+@@ -354,7 +354,7 @@ def test_wilor_video_pipeline():
+     from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import WiLorHandPose3dEstimationPipeline
+ 
+     LIGHT_PURPLE = (0.25098039, 0.274117647, 0.65882353)
+-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
++    device = torch.device("xpu") if hasattr(torch, "xpu") and torch.xpu.is_available() else torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+     dtype = torch.float16
+ 
+     pipe = WiLorHandPose3dEstimationPipeline(device=device, dtype=dtype)
+-- 
+2.43.0
+

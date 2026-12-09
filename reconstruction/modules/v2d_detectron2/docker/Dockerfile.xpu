@@ -1,0 +1,37 @@
+# Intel XPU image for v2d_detectron2 (torch from v2d_base:xpu).
+#
+# detectron2 builds CUDA extensions only when CUDA is present, so on XPU it is
+# built CPU-only (ROIAlign/NMS/deform-conv CUDA kernels have no XPU dispatch).
+# The base image has no C++ compiler, so build-essential is installed for the
+# CPU extension build. A forward pass on XPU completes (random-weight probe);
+# the default stays V2D_DEVICE_DETECTRON2=cpu until real-weight detections match CPU.
+ARG BASE_IMAGE=v2d_base:xpu
+FROM ${BASE_IMAGE}
+
+ARG V2D_BACKEND=xpu
+ENV V2D_DEVICE_DETECTRON2=cpu
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y \
+    build-essential \
+    libgl1 \
+    libglib2.0-0 \
+    git \
+    zip \
+    && rm -rf /var/lib/apt/lists/*
+
+# CPU-only detectron2 build (no CUDA present, FORCE_CUDA unset).
+# setuptools<81: detectron2 model_zoo imports pkg_resources, removed in newer setuptools.
+RUN pip install "setuptools<81" wheel ninja packaging \
+ && pip install 'detectron2[all] @ git+https://github.com/facebookresearch/detectron2.git@a1ce2f9' --no-build-isolation
+
+COPY . /workspace
+
+RUN pip install -e "/workspace/v2d_common[io]" \
+                -e /workspace/v2d_mv \
+                -e /workspace/v2d_detectron2/lib
+
+RUN python -c "import torch; assert '+xpu' in torch.__version__, torch.__version__; import detectron2; print('detectron2', detectron2.__version__)"
+
+ENV TORCH_HOME=/tmp/torch_cache

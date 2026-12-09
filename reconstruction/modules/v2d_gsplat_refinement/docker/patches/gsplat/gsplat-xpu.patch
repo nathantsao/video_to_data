@@ -1,0 +1,128 @@
+diff --git a/gsplat/rendering.py b/gsplat/rendering.py
+index 875cecc..412b2c8 100644
+--- a/gsplat/rendering.py
++++ b/gsplat/rendering.py
+@@ -1582,6 +1582,8 @@ def rasterization_2dgs(
+ 
+     # TODO: SH also suport N-D.
+     # Compute the per-view colors
++    if not packed and not (colors.dim() == num_batch_dims + 3 and sh_degree is None):
++        colors = colors[..., None, :, :].expand((-1,) * num_batch_dims + (C, -1, -1))
+     # if not (
+     #     colors.dim() == num_batch_dims + 3 and sh_degree is None
+     # ):  # silently support [..., C, N, D] color.
+diff --git a/gsplat/sycl/include/kernels/Projection2DGSFusedFwdKernel.hpp b/gsplat/sycl/include/kernels/Projection2DGSFusedFwdKernel.hpp
+index fb97c16..fa8577c 100644
+--- a/gsplat/sycl/include/kernels/Projection2DGSFusedFwdKernel.hpp
++++ b/gsplat/sycl/include/kernels/Projection2DGSFusedFwdKernel.hpp
+@@ -6,6 +6,10 @@
+ 
+ namespace gsplat::xpu {
+ 
++// ceil(sqrt(ln 255)): pixel reach of the rasterizer's 2D filter at
++// alpha >= 1/255.
++constexpr float FILTER_EXTENT_2DGS = 3.0f;
++
+ template <typename T> inline float sum(vec3<T> a) { return a.x + a.y + a.z; }
+ 
+ template <typename T> struct Projection2DGSFusedFwdKernel {
+@@ -173,11 +177,16 @@ template <typename T> struct Projection2DGSFusedFwdKernel {
+             return;
+         }
+ 
++        // Sub-pixel splats still reach neighbouring tiles through the 2D
++        // filter term.
++        const T bound_x = sycl::max(radius_x, T(FILTER_EXTENT_2DGS));
++        const T bound_y = sycl::max(radius_y, T(FILTER_EXTENT_2DGS));
++
+         // Culling: mask out gaussians outside the image region
+-        if (mean2d.x + radius_x <= T(0) ||
+-            mean2d.x - radius_x >= m_image_width ||
+-            mean2d.y + radius_y <= T(0) ||
+-            mean2d.y - radius_y >= m_image_height) {
++        if (mean2d.x + bound_x <= T(0) ||
++            mean2d.x - bound_x >= m_image_width ||
++            mean2d.y + bound_y <= T(0) ||
++            mean2d.y - bound_y >= m_image_height) {
+             m_radii[idx * 2] = 0;
+             m_radii[idx * 2 + 1] = 0;
+             return;
+@@ -193,8 +202,8 @@ template <typename T> struct Projection2DGSFusedFwdKernel {
+         normal *= multiplier;
+ 
+         // Write to outputs
+-        m_radii[idx * 2] = (int32_t)radius_x;
+-        m_radii[idx * 2 + 1] = (int32_t)radius_y;
++        m_radii[idx * 2] = (int32_t)bound_x;
++        m_radii[idx * 2 + 1] = (int32_t)bound_y;
+         m_means2d[idx * 2] = mean2d.x;
+         m_means2d[idx * 2 + 1] = mean2d.y;
+         m_depths[idx] = mean_c.z;
+diff --git a/gsplat/sycl/include/kernels/RasterizeToPixels2DGSBwdKernel.hpp b/gsplat/sycl/include/kernels/RasterizeToPixels2DGSBwdKernel.hpp
+index f00108b..13973a4 100644
+--- a/gsplat/sycl/include/kernels/RasterizeToPixels2DGSBwdKernel.hpp
++++ b/gsplat/sycl/include/kernels/RasterizeToPixels2DGSBwdKernel.hpp
+@@ -245,8 +245,10 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSBwdKernel {
+         // Load gradients for this pixel
+         BufferType_t<float, COLOR_DIM> v_render_c{};
+         if (inside) {
++            // sycl::vec<float, 3> is padded to 4 lanes, so 3 channels use
++            // scalar access.
+             if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                          COLOR_DIM <= 4) {
++                          COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                 v_render_c =
+                     *reinterpret_cast<const BufferType_t<float, COLOR_DIM> *>(
+                         v_render_colors_ptr + pix_id * COLOR_DIM
+@@ -330,7 +332,7 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSBwdKernel {
+ 
+                 // Load colors
+                 if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                              COLOR_DIM <= 4) {
++                              COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                     m_slm_rgbs[tr] = *reinterpret_cast<
+                         const BufferType_t<float, COLOR_DIM> *>(
+                         m_colors + g * COLOR_DIM
+@@ -595,7 +597,7 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSBwdKernel {
+ 
+                 // Reduce RGB gradients
+                 if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                              COLOR_DIM <= 4) {
++                              COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                     v_rgb_local = sycl::reduce_over_group(
+                         sub_group,
+                         v_rgb_local,
+diff --git a/gsplat/sycl/include/kernels/RasterizeToPixels2DGSFwdKernel.hpp b/gsplat/sycl/include/kernels/RasterizeToPixels2DGSFwdKernel.hpp
+index bbf5201..9357473 100644
+--- a/gsplat/sycl/include/kernels/RasterizeToPixels2DGSFwdKernel.hpp
++++ b/gsplat/sycl/include/kernels/RasterizeToPixels2DGSFwdKernel.hpp
+@@ -313,8 +313,10 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSFwdKernel {
+                 float vis = alpha * T;
+ 
+                 // Accumulate color
++                // sycl::vec<float, 3> is padded to 4 lanes, so 3 channels use
++                // scalar access.
+                 if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                              COLOR_DIM <= 4) {
++                              COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                     const auto *c_ptr = reinterpret_cast<
+                         const BufferType_t<float, COLOR_DIM> *>(
+                         m_colors + g * COLOR_DIM
+@@ -361,7 +363,7 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSFwdKernel {
+             if (backgrounds_ptr == nullptr) {
+                 // No background
+                 if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                              COLOR_DIM <= 4) {
++                              COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                     *reinterpret_cast<BufferType_t<float, COLOR_DIM> *>(
+                         render_colors_ptr + pix_id * COLOR_DIM
+                     ) = pix_out;
+@@ -373,7 +375,7 @@ template <uint32_t COLOR_DIM> struct RasterizeToPixels2DGSFwdKernel {
+             } else {
+                 // With background
+                 if constexpr (BufferType<float, COLOR_DIM>::isVec &&
+-                              COLOR_DIM <= 4) {
++                              COLOR_DIM != 3 && COLOR_DIM <= 4) {
+                     BufferType_t<float, COLOR_DIM> bg;
+                     for (uint32_t k = 0; k < COLOR_DIM; ++k) {
+                         bg[k] = backgrounds_ptr[k];

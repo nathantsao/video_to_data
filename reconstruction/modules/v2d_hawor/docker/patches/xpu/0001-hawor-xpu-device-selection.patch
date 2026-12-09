@@ -1,0 +1,340 @@
+diff --git a/hawor/utils/device.py b/hawor/utils/device.py
+new file mode 100644
+index 0000000..e2fc01c
+--- /dev/null
++++ b/hawor/utils/device.py
+@@ -0,0 +1,18 @@
++import os
++
++import torch
++
++
++def default_device() -> torch.device:
++    """Return the compute device for HaWoR.
++
++    Honors HAWOR_DEVICE when set, otherwise prefers CUDA, then Intel XPU, then CPU.
++    """
++    override = os.environ.get("HAWOR_DEVICE")
++    if override:
++        return torch.device(override)
++    if torch.cuda.is_available():
++        return torch.device("cuda")
++    if hasattr(torch, "xpu") and torch.xpu.is_available():
++        return torch.device("xpu")
++    return torch.device("cpu")
+diff --git a/hawor/utils/process.py b/hawor/utils/process.py
+index 89bfc33..8b10d35 100644
+--- a/hawor/utils/process.py
++++ b/hawor/utils/process.py
+@@ -1,6 +1,7 @@
+ import torch
+ from lib.models.mano_wrapper import MANO
+ from hawor.utils.geometry import aa_to_rotmat
++from hawor.utils.device import default_device
+ import numpy as np
+ import sys
+ import os
+@@ -47,7 +48,7 @@ def run_mano(trans, root_orient, hand_pose, is_right=None, betas=None, use_cuda=
+     mano_cfg = {k.lower(): v for k,v in MANO_cfg.items()}
+     mano = MANO(**mano_cfg)
+     if use_cuda:
+-        mano = mano.cuda()
++        mano = mano.to(default_device())
+ 
+     B, T, _ = root_orient.shape
+     NUM_JOINTS = 15
+@@ -62,7 +63,7 @@ def run_mano(trans, root_orient, hand_pose, is_right=None, betas=None, use_cuda=
+     rotmat_mano_params['transl'] = trans.reshape(B*T, 3)
+ 
+     if use_cuda:
+-        mano_output = mano(**{k: v.float().cuda() for k,v in rotmat_mano_params.items()}, pose2rot=False)
++        mano_output = mano(**{k: v.float().to(default_device()) for k,v in rotmat_mano_params.items()}, pose2rot=False)
+     else:
+         mano_output = mano(**{k: v.float() for k,v in rotmat_mano_params.items()}, pose2rot=False)
+ 
+@@ -126,7 +127,7 @@ def run_mano_left(trans, root_orient, hand_pose, is_right=None, betas=None, use_
+     mano_cfg = {k.lower(): v for k,v in MANO_cfg.items()}
+     mano = MANO(**mano_cfg)
+     if use_cuda:
+-        mano = mano.cuda()
++        mano = mano.to(default_device())
+     
+     # fix MANO shapedirs of the left hand bug (https://github.com/vchoutas/smplx/issues/48)
+     if fix_shapedirs:
+@@ -145,7 +146,7 @@ def run_mano_left(trans, root_orient, hand_pose, is_right=None, betas=None, use_
+     rotmat_mano_params['transl'] = trans.reshape(B*T, 3)
+ 
+     if use_cuda:
+-        mano_output = mano(**{k: v.float().cuda() for k,v in rotmat_mano_params.items()}, pose2rot=False)
++        mano_output = mano(**{k: v.float().to(default_device()) for k,v in rotmat_mano_params.items()}, pose2rot=False)
+     else:
+         mano_output = mano(**{k: v.float() for k,v in rotmat_mano_params.items()}, pose2rot=False)
+ 
+diff --git a/infiller/hand_utils/process.py b/infiller/hand_utils/process.py
+index bb40b94..fd8d493 100644
+--- a/infiller/hand_utils/process.py
++++ b/infiller/hand_utils/process.py
+@@ -2,6 +2,7 @@ import torch
+ from hand_utils.mano_wrapper import MANO
+ from hand_utils.geometry_utils import aa_to_rotmat
+ import numpy as np
++from hawor.utils.device import default_device
+ 
+ def run_mano(trans, root_orient, hand_pose, is_right=None, betas=None, use_cuda=True):
+     """
+@@ -23,7 +24,7 @@ def run_mano(trans, root_orient, hand_pose, is_right=None, betas=None, use_cuda=
+     mano_cfg = {k.lower(): v for k,v in MANO_cfg.items()}
+     mano = MANO(**mano_cfg)
+     if use_cuda:
+-        mano = mano.cuda()
++        mano = mano.to(default_device())
+ 
+     B, T, _ = root_orient.shape
+     NUM_JOINTS = 15
+@@ -38,7 +39,7 @@ def run_mano(trans, root_orient, hand_pose, is_right=None, betas=None, use_cuda=
+     rotmat_mano_params['transl'] = trans.reshape(B*T, 3)
+ 
+     if use_cuda:
+-        mano_output = mano(**{k: v.float().cuda() for k,v in rotmat_mano_params.items()}, pose2rot=False)
++        mano_output = mano(**{k: v.float().to(default_device()) for k,v in rotmat_mano_params.items()}, pose2rot=False)
+     else:
+         mano_output = mano(**{k: v.float() for k,v in rotmat_mano_params.items()}, pose2rot=False)
+ 
+@@ -100,7 +101,7 @@ def run_mano_left(trans, root_orient, hand_pose, is_right=None, betas=None, use_
+     mano_cfg = {k.lower(): v for k,v in MANO_cfg.items()}
+     mano = MANO(**mano_cfg)
+     if use_cuda:
+-        mano = mano.cuda()
++        mano = mano.to(default_device())
+     
+     # fix MANO shapedirs of the left hand bug (https://github.com/vchoutas/smplx/issues/48)
+     if fix_shapedirs:
+@@ -119,7 +120,7 @@ def run_mano_left(trans, root_orient, hand_pose, is_right=None, betas=None, use_
+     rotmat_mano_params['transl'] = trans.reshape(B*T, 3)
+ 
+     if use_cuda:
+-        mano_output = mano(**{k: v.float().cuda() for k,v in rotmat_mano_params.items()}, pose2rot=False)
++        mano_output = mano(**{k: v.float().to(default_device()) for k,v in rotmat_mano_params.items()}, pose2rot=False)
+     else:
+         mano_output = mano(**{k: v.float() for k,v in rotmat_mano_params.items()}, pose2rot=False)
+ 
+diff --git a/lib/models/hawor.py b/lib/models/hawor.py
+index 34a081c..aa509a1 100644
+--- a/lib/models/hawor.py
++++ b/lib/models/hawor.py
+@@ -10,6 +10,7 @@ from yacs.config import CfgNode
+ 
+ from lib.datasets.track_dataset import TrackDatasetEval
+ from lib.models.modules import MANOTransformerDecoderHead, temporal_attention
++from hawor.utils.device import default_device
+ from hawor.utils.pylogger import get_pylogger
+ from hawor.utils.render_openpose import render_openpose
+ from lib.utils.geometry import rot6d_to_rotmat_hmr2 as rot6d_to_rotmat
+@@ -376,7 +377,9 @@ class HAWOR(pl.LightningModule):
+ 
+         return output
+ 
+-    def inference(self, imgfiles, boxes, img_focal, img_center, device='cuda', do_flip=False):
++    def inference(self, imgfiles, boxes, img_focal, img_center, device=None, do_flip=False):
++        if device is None:
++            device = default_device()
+         db = TrackDatasetEval(imgfiles, boxes, img_focal=img_focal, 
+                         img_center=img_center, normalization=True, dilate=1.2, do_flip=do_flip)
+ 
+diff --git a/lib/vis/renderer.py b/lib/vis/renderer.py
+index efe7e6a..ac35218 100644
+--- a/lib/vis/renderer.py
++++ b/lib/vis/renderer.py
+@@ -4,20 +4,25 @@ import cv2
+ import torch
+ import numpy as np
+ 
+-from pytorch3d.renderer import (
+-    PerspectiveCameras,
+-    TexturesVertex,
+-    PointLights,
+-    Materials,
+-    RasterizationSettings,
+-    MeshRenderer,
+-    MeshRasterizer,
+-    SoftPhongShader,
+-)
+-from pytorch3d.structures import Meshes
+-from pytorch3d.structures.meshes import join_meshes_as_scene
+-from pytorch3d.renderer.cameras import look_at_rotation
+-from pytorch3d.renderer.camera_conversions import _cameras_from_opencv_projection
++try:
++    from pytorch3d.renderer import (
++        PerspectiveCameras,
++        TexturesVertex,
++        PointLights,
++        Materials,
++        RasterizationSettings,
++        MeshRenderer,
++        MeshRasterizer,
++        SoftPhongShader,
++    )
++    from pytorch3d.structures import Meshes
++    from pytorch3d.structures.meshes import join_meshes_as_scene
++    from pytorch3d.renderer.cameras import look_at_rotation
++    from pytorch3d.renderer.camera_conversions import _cameras_from_opencv_projection
++    _HAS_PYTORCH3D = True
++except ImportError:
++    # pytorch3d is CUDA-oriented; without it only the projected-mask path is usable.
++    _HAS_PYTORCH3D = False
+ 
+ from .tools import get_colors, checkerboard_geometry
+ 
+@@ -111,8 +116,12 @@ class Renderer():
+         self.device = device
+ 
+         self.initialize_camera_params()
+-        self.lights = PointLights(device=device, location=[[0.0, 0.0, -10.0]])
+-        self.create_renderer(bin_size, max_faces_per_bin)
++        if _HAS_PYTORCH3D:
++            self.lights = PointLights(device=device, location=[[0.0, 0.0, -10.0]])
++            self.create_renderer(bin_size, max_faces_per_bin)
++        else:
++            self.lights = None
++            self.renderer = None
+ 
+     def create_renderer(self, bin_size, max_faces_per_bin):
+         self.renderer = MeshRenderer(
+@@ -151,7 +160,7 @@ class Renderer():
+         self.K_full, self.image_sizes = update_intrinsics_from_bbox(self.K, self.bboxes)
+ 
+         # self.K_full = self.K  # test
+-        self.cameras = self.create_camera()
++        self.cameras = self.create_camera() if _HAS_PYTORCH3D else None
+ 
+     def create_camera(self, R=None, T=None):
+         if R is not None:
+@@ -172,6 +181,8 @@ class Renderer():
+         # T: [1, 3] Tensor
+         # K: [1, 3, 3] Tensor
+         # image_size: [1, 2] Tensor in HW
++        if not _HAS_PYTORCH3D:
++            return None, None
+         if K is None:
+             K = self.K
+ 
+diff --git a/scripts/scripts_test_video/hawor_slam.py b/scripts/scripts_test_video/hawor_slam.py
+index 2baf334..5158f78 100644
+--- a/scripts/scripts_test_video/hawor_slam.py
++++ b/scripts/scripts_test_video/hawor_slam.py
+@@ -91,7 +91,8 @@ def hawor_slam(args, start_idx, end_idx):
+     print('DBA errors:', droid.backend.errors)
+ 
+     del droid
+-    torch.cuda.empty_cache()
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
+ 
+     # Estimate scale  
+     block_print()  
+diff --git a/scripts/scripts_test_video/hawor_video.py b/scripts/scripts_test_video/hawor_video.py
+index c7f2995..64d9a4e 100644
+--- a/scripts/scripts_test_video/hawor_video.py
++++ b/scripts/scripts_test_video/hawor_video.py
+@@ -17,6 +17,7 @@ from lib.eval_utils.custom_utils import interpolate_bboxes
+ from lib.eval_utils.filling_utils import filling_postprocess, filling_preprocess
+ from lib.vis.renderer import Renderer
+ from hawor.utils.process import get_mano_faces, run_mano, run_mano_left
++from hawor.utils.device import default_device
+ from hawor.utils.rotation import angle_axis_to_rotation_matrix, rotation_matrix_to_angle_axis
+ from infiller.lib.model.network import TransformerModel
+ 
+@@ -40,7 +41,7 @@ def load_hawor(checkpoint_path):
+ 
+ def hawor_motion_estimation(args, start_idx, end_idx, seq_folder):
+     model, model_cfg = load_hawor(args.checkpoint)
+-    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
++    device = default_device()
+     model = model.to(device)
+     model.eval()
+ 
+@@ -99,7 +100,7 @@ def hawor_motion_estimation(args, start_idx, end_idx, seq_folder):
+ 
+     bin_size = 128
+     max_faces_per_bin = 20000
+-    renderer = Renderer(img.shape[1], img.shape[0], img_focal, 'cuda', 
++    renderer = Renderer(img.shape[1], img.shape[0], img_focal, str(default_device()), 
+                     bin_size=bin_size, max_faces_per_bin=max_faces_per_bin)
+     # get faces
+     faces = get_mano_faces()
+@@ -202,15 +203,15 @@ def hawor_motion_estimation(args, start_idx, end_idx, seq_folder):
+             vertices = outputs["vertices"][0].cpu()  # (T, N, 3)
+             for img_i, _ in enumerate(img_ck):
+                 if do_flip:
+-                    faces = torch.from_numpy(faces_left).cuda()
++                    faces = torch.from_numpy(faces_left).to(default_device())
+                 else:
+-                    faces = torch.from_numpy(faces_right).cuda()
+-                cam_R = torch.eye(3).unsqueeze(0).cuda()
+-                cam_T = torch.zeros(1, 3).cuda()
++                    faces = torch.from_numpy(faces_right).to(default_device())
++                cam_R = torch.eye(3).unsqueeze(0).to(default_device())
++                cam_T = torch.zeros(1, 3).to(default_device())
+                 cameras, lights = renderer.create_camera_from_cv(cam_R, cam_T)
+                 verts_color = torch.tensor([0, 0, 255, 255]) / 255
+                 vertices_i = vertices[[img_i]]
+-                rend, mask = renderer.render_multiple(vertices_i.unsqueeze(0).cuda(), faces, verts_color.unsqueeze(0).cuda(), cameras, lights)
++                rend, mask = renderer.render_multiple(vertices_i.unsqueeze(0).to(default_device()), faces, verts_color.unsqueeze(0).to(default_device()), cameras, lights)
+                 
+                 model_masks[frame_ck[img_i]] += mask
+                 
+@@ -222,7 +223,7 @@ def hawor_motion_estimation(args, start_idx, end_idx, seq_folder):
+ def hawor_infiller(args, start_idx, end_idx, frame_chunks_all):
+     # load infiller
+     weight_path = args.infiller_weight
+-    device = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
++    device = default_device()
+     ckpt = torch.load(weight_path, map_location=device)
+     pos_dim = 3
+     shape_dim = 10
+diff --git a/thirdparty/Metric3D/metric.py b/thirdparty/Metric3D/metric.py
+index 7aaac60..bf8818d 100644
+--- a/thirdparty/Metric3D/metric.py
++++ b/thirdparty/Metric3D/metric.py
+@@ -8,6 +8,7 @@ import numpy as np
+ import torch
+ from PIL import Image
+ from mmengine import Config
++from hawor.utils.device import default_device
+ # metric 3d
+ metric3d_path = Path(__file__).resolve().parent
+ metric3d_mono_path = metric3d_path / 'mono'
+@@ -52,7 +53,7 @@ class Metric3D:
+         cfg:Config = self._load_config_(model_name, checkpoint)
+         # build model
+         model = get_configured_monodepth_model(cfg, )
+-        model = torch.nn.DataParallel(model).cuda()
++        model = torch.nn.DataParallel(model).to(default_device())
+         model, _, _, _ = load_ckpt(cfg.load_from, model, strict_match=False)
+         model.eval()
+         # save to self
+diff --git a/thirdparty/Metric3D/mono/utils/do_test.py b/thirdparty/Metric3D/mono/utils/do_test.py
+index 1f0ced1..a7e2e25 100644
+--- a/thirdparty/Metric3D/mono/utils/do_test.py
++++ b/thirdparty/Metric3D/mono/utils/do_test.py
+@@ -12,6 +12,7 @@ from PIL import Image
+ import matplotlib.pyplot as plt
+ 
+ from mono.utils.unproj_pcd import reconstruct_pcd, save_point_cloud
++from hawor.utils.device import default_device
+ 
+ def to_cuda(data: dict):
+     for k, v in data.items():
+@@ -193,10 +194,10 @@ def transform_test_data_scalecano(rgb, intrinsic, data_basic):
+ 
+     rgb = torch.from_numpy(rgb.transpose((2, 0, 1))).float()
+     rgb = torch.div((rgb - mean), std)
+-    rgb = rgb.cuda()
++    rgb = rgb.to(default_device())
+     
+     cam_model = torch.from_numpy(cam_model.transpose((2, 0, 1))).float()
+-    cam_model = cam_model[None, :, :, :].cuda()
++    cam_model = cam_model[None, :, :, :].to(default_device())
+     cam_model_stacks = [
+         torch.nn.functional.interpolate(cam_model, size=(cam_model.shape[2]//i, cam_model.shape[3]//i), mode='bilinear', align_corners=False)
+         for i in [2, 4, 8, 16, 32]

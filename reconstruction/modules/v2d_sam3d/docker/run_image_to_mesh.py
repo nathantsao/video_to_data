@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import os
+from v2d.docker.backend import PROXY_VARS
 from v2d.docker.container import run_in_container
 from v2d.sam3d.docker._config import IMAGE_NAME, MODULES_DIR
 
@@ -55,7 +56,13 @@ def run_image_to_mesh(
         dev=dev,
         modules_dir=MODULES_DIR,
         gpus=True,
-        env={"TORCH_HOME": f"{weights_container}/torch_home", "HF_HOME": f"{weights_container}/hf_home"},
+        # Proxy variables are forwarded (when set on the host) because the DINOv2 backbone is loaded
+        # through torch.hub, which reaches github.com on first use.
+        env={
+            "TORCH_HOME": f"{weights_container}/torch_home",
+            "HF_HOME": f"{weights_container}/hf_home",
+            **{name: os.environ[name] for name in PROXY_VARS if os.environ.get(name)},
+        },
     )
 
 

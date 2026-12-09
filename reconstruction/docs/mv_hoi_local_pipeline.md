@@ -67,6 +67,12 @@ remounting a camera.
   diagnostic videos
 - Network access for initial image builds and model downloads
 
+On Intel XPU hosts (Arc Pro, Data Center GPU Max) the stage-by-stage status,
+the `V2D_DEVICE` routing, and the stages that stay on CPU are in
+[xpu.md](xpu.md). `run_mv_hoi_reconstruction.py` refuses an XPU run when a
+GPU stage has no XPU build. `v2d_mv_postprocess` has no tensor compute and runs
+on CPU on every host.
+
 With model weights, caches, and compatible TensorRT engines already prepared,
 local reconstruction of a 30-second sequence on an RTX 4090 takes approximately
 one hour. This is a warm-start reference rather than a performance guarantee:

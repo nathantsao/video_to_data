@@ -12,6 +12,12 @@ import tensorrt as trt
 from cuda.bindings import driver as cuda_driver
 from cuda.bindings import runtime as cuda_runtime
 
+from v2d.foundation_stereo.lib.stereo_utils import (  # noqa: F401  (re-exported)
+    MAX_DEPTH_METERS,
+    MIN_DISPARITY_THRESHOLD,
+    disparity_to_depth,
+)
+
 
 # Foundation Stereo model constants
 MODEL_INPUT_HEIGHT = 576
@@ -21,11 +27,6 @@ BASE_MODEL_NAME = 'deployable_foundationstereo_small_576x960_v2.0'
 # ImageNet normalization parameters used during training
 IMAGENET_MEAN = [123.675, 116.28, 103.53]
 IMAGENET_STDDEV = [58.395, 57.12, 57.375]
-
-# Stereo depth conversion constants
-MIN_DISPARITY_THRESHOLD = 0.01
-MAX_DEPTH_METERS = 655.35  # clip before inverse-depth encoding; beyond this quantization error grows large
-
 
 class FoundationStereoInference:
     """TensorRT-based Foundation Stereo inference engine.
@@ -296,24 +297,3 @@ class FoundationStereoInference:
             interpolation=cv2.INTER_LINEAR,
         )
 
-
-def disparity_to_depth(disparity_px: np.ndarray, fx_px: float, baseline_m: float) -> np.ndarray:
-    """Convert a disparity map to metric depth in meters.
-
-    Formula: depth_m = fx_px * baseline_m / disparity_px
-
-    Args:
-        disparity_px: float32 disparity map (H×W) in pixels, at original image resolution
-        fx_px: focal length in pixels (x-axis)
-        baseline_m: stereo baseline in meters
-
-    Returns:
-        float32 depth map in meters (H×W); invalid/zero-disparity pixels are 0.
-    """
-    depth_m = np.zeros_like(disparity_px, dtype=np.float32)
-    valid = disparity_px > MIN_DISPARITY_THRESHOLD
-    if np.any(valid):
-        depth_m_vals = (fx_px * baseline_m) / disparity_px[valid]
-        depth_m_vals = np.clip(depth_m_vals, 0.0, MAX_DEPTH_METERS)
-        depth_m[valid] = depth_m_vals
-    return depth_m

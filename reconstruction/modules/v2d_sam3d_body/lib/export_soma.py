@@ -39,6 +39,8 @@ from soma.io import save_soma_npz
 from soma.pose_inversion import PoseInversion
 from soma.units import Unit
 
+from v2d.common.device import get_device, synchronize
+
 logger = logging.getLogger(__name__)
 
 MHR_JIT_RELPATH = "sam-3d-body-dinov3/assets/mhr_model.pt"
@@ -115,7 +117,7 @@ def load_vertices_from_mesh(
 
 
 def load_vertices_from_forward(
-    params_data: dict, weights_dir: Path, device: str = "cuda",
+    params_data: dict, weights_dir: Path, device: str | None = None,
 ) -> torch.Tensor:
     """Path B: run MHR JIT forward pass to obtain vertices.
 
@@ -123,6 +125,7 @@ def load_vertices_from_forward(
     MHR flexible bone-length parameters are preserved and supplied to SOMA's
     MHR identity model during pose inversion.
     """
+    device = device or str(get_device(module="sam3d_body"))
     mhr_path = weights_dir / MHR_JIT_RELPATH
     if not mhr_path.exists():
         raise FileNotFoundError(
@@ -305,7 +308,7 @@ def _render_chamfer_heatmap(
     fps: int = 30,
     image_size: tuple[int, int] = (1024, 1024),
     max_dist_cm: float = 6.0,
-    device: str = "cuda",
+    device: str | None = None,
 ) -> None:
     """Render a side-by-side bidirectional chamfer-distance heatmap video.
 
@@ -335,7 +338,7 @@ def _render_chamfer_heatmap(
     verts_soma_np = verts_soma_np - centroids
 
     # Per-frame bidirectional nearest-vertex distance (cm).
-    device_t = torch.device(device if torch.cuda.is_available() else "cpu")
+    device_t = torch.device(device) if device else get_device(module="sam3d_body")
     mhr_dists_all = np.empty((N, verts_mhr.shape[1]), dtype=np.float32)
     soma_dists_all = np.empty((N, verts_soma.shape[1]), dtype=np.float32)
     with torch.no_grad():
@@ -465,9 +468,10 @@ def export_soma(
     foot_weight: float | None = None,
     batch_size: int = 64,
     output_unit: str = "meters",
-    device: str = "cuda",
+    device: str | None = None,
     debug: int = 0,
 ) -> None:
+    device = device or str(get_device(module="sam3d_body"))
     if not params_path.exists():
         raise FileNotFoundError(f"Required file not found: {params_path}")
 
@@ -529,7 +533,7 @@ def export_soma(
         autograd_pose_prior_weights
     )
 
-    torch.cuda.synchronize()
+    synchronize(module="sam3d_body")
     t0 = time.perf_counter()
 
     for start in range(0, N, batch_size):
@@ -559,7 +563,7 @@ def export_soma(
         all_root_transl.append(result["root_translation"].cpu())
         all_errors.append(result["per_vertex_error"].cpu())
 
-    torch.cuda.synchronize()
+    synchronize(module="sam3d_body")
     dt = time.perf_counter() - t0
 
     rotations = torch.cat(all_rotations, dim=0)
@@ -696,7 +700,7 @@ def main() -> None:
         "--output_unit", type=str, default="meters",
         choices=["meters", "centimeters", "millimeters"],
     )
-    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
         "--debug", type=int, default=0,
         help="Debug level. >0 renders MHR vs SOMA comparison video",

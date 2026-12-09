@@ -1,0 +1,15 @@
+*/docker/*
+!v2d_sam3d/docker/patches/
+*/assets/
+*/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git/
+*/.git/
+*/.gitignore
+*/.dockerignore
+*.ipynb_checkpoints/
+*/data/
+*/checkpoints/
+common/

@@ -12,13 +12,14 @@ import imageio.v3 as iio
 import torch
 from tqdm import tqdm
 
+from v2d.common.device import get_device
 from v2d.common.video import FrameSource, get_video_writer
 
 from .build_detector import Detector
 from .bytetracker import ByteTracker
 from .tracker import IoUTracker
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = get_device(module="detectron2")
 
 
 @dataclass
