@@ -104,6 +104,11 @@ downloads the reconstruction weights, and prepares the Robotic Grounding contain
 The repository includes `reconstruction/assets/tissue_box.mp4` through Git LFS. The example below
 uses its matching task profile, which supplies the object prompt `"a tissue box"`.
 
+For `--backend xpu`, `setup` also builds `flash_chord-xpu:<image_version>` using
+`robotic_grounding/flash_chord/docker/run.sh`. This build runs even with
+`--skip-reconstruction`. Run `doctor` afterward to verify the image exists before
+`simulate` or FlashCHORD expert training; these stages do not build the image themselves.
+
 ```bash
 ./run_e2e.sh init \
   --run-root "$PWD/.e2e/tissue_box" \

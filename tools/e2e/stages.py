@@ -240,13 +240,19 @@ def _xpu_setup_stage(config: E2EConfig) -> Stage:
          _command((sys.executable, "-m", "v2d.docker.build_base"),
                   cwd=RECONSTRUCTION_ROOT, label="build the shared XPU base image",
                   env={"V2D_DEVICE": "xpu"}),
+            _command(
+                ("bash", ROBOTIC_ROOT / "flash_chord/docker/run.sh", "build",
+                 str(config.runtime["image_version"])),
+                cwd=ROBOTIC_ROOT / "flash_chord", label="build the FlashCHORD XPU image",
+                env={"FLASH_CHORD_BACKEND": "xpu"},
+            ),
          _command(
             ("docker", "build", *proxy_args, "-f", ROBOTIC_ROOT / "workflow/Dockerfile.xpu",
              "-t", f"robotic-grounding-xpu:{config.runtime['image_version']}",
              RECONSTRUCTION_ROOT / "modules"),
             cwd=REPO_ROOT, label="build the offline XPU loader and retarget image",
         ),),
-        description="build offline XPU retargeting on the shared v2d_base:xpu image",
+        description="build XPU retargeting and FlashCHORD simulation/training images",
     )
 
 
@@ -258,6 +264,10 @@ def doctor_stages(config: E2EConfig) -> list[Stage]:
             (
                 _command(("git", "lfs", "fsck"), cwd=REPO_ROOT, label="verify Git LFS objects"),
                 _command(("xpu-smi", "discovery"), cwd=REPO_ROOT, label="verify Intel GPUs"),
+                _command(
+                    ("docker", "image", "inspect", f"flash_chord-xpu:{config.runtime['image_version']}"),
+                    cwd=REPO_ROOT, label="verify the FlashCHORD XPU image (run setup if missing)",
+                ),
                 _container_command(config, ("python", "-c",
                     "import torch, pink, pinocchio, pxr; "
                     "assert torch.xpu.is_available(), 'XPU unavailable'; "
@@ -265,7 +275,7 @@ def doctor_stages(config: E2EConfig) -> list[Stage]:
                     label="verify offline XPU runtime and device access"),
             ),
             inputs=(config.input_path("mano_dir"),),
-            description="validate the offline XPU reconstruction/retarget runtime",
+            description="validate XPU reconstruction/retarget runtime and FlashCHORD image",
         )]
     groot = config.input_path("isaac_groot_dir")
     checks = (

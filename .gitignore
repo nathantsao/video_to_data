@@ -16,7 +16,7 @@ Datagen_Checkpoints/
 
 # Local virtual environment
 .venv
-__pycache__
+__pycache__/
 *.pyc
 
 # Third party dependencies

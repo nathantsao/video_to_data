@@ -13,7 +13,7 @@
 #   docker run --rm -it --device /dev/dri --ipc=host \
 #     --group-add "$(getent group render | cut -d: -f3)" flash_chord:xpu
 #
-ARG UBUNTU_TAG=24.04
+ARG BASE_IMAGE=v2d_oneapi:xpu
 ARG UV_TAG=0.11.21
 
 FROM ghcr.io/astral-sh/uv:${UV_TAG} AS uvbin
@@ -21,7 +21,9 @@ FROM ghcr.io/astral-sh/uv:${UV_TAG} AS uvbin
 #####################################################################
 # base: Intel GPU runtime, oneAPI DPC++ compiler, Python 3.12 venv
 #####################################################################
-FROM ubuntu:${UBUNTU_TAG} AS base
+FROM ${BASE_IMAGE} AS base
+
+USER root
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -30,6 +32,7 @@ COPY --from=uvbin /uv /uvx /bin/
 # OpenGL / EGL / X11 client libs (headless GUI), fonts, tooling.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl wget gpg git build-essential \
+        libze-dev libhwloc15 \
         python3.12 python3.12-venv python3.12-dev \
         libglvnd0 libgl1 libglx0 libegl1 libgles2 libopengl0 \
         libglu1-mesa libosmesa6 libglfw3 \
@@ -38,34 +41,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fontconfig libfreetype6 xvfb \
     && rm -rf /var/lib/apt/lists/*
 
-# Intel graphics compute runtime (Level Zero + OpenCL) for XPU device access.
-RUN wget -qO- https://repositories.intel.com/gpu/intel-graphics.key \
-       | gpg --dearmor -o /usr/share/keyrings/intel-graphics.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble unified" \
-       > /etc/apt/sources.list.d/intel-gpu.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libze1 libze-intel-gpu1 intel-opencl-icd \
-    && rm -rf /var/lib/apt/lists/*
+RUN printf '%s\n' /opt/intel/oneapi/compiler/latest/lib /opt/intel/oneapi/umf/latest/lib \
+        > /etc/ld.so.conf.d/oneapi-sycl.conf \
+    && test -f /opt/intel/oneapi/umf/latest/lib/libumf.so.1 \
+    && ldconfig \
+    && python -c "import ctypes; ctypes.CDLL('/opt/intel/oneapi/compiler/latest/lib/libur_adapter_level_zero.so')"
 
-# oneAPI DPC++ compiler (icpx) for the warp-sycl.so build. Its libsycl runtime
-# is needed at run time, so its lib dir is registered with the dynamic linker.
-RUN wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
-       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/intel-oneapi.gpg] https://apt.repos.intel.com/oneapi all main" \
-       > /etc/apt/sources.list.d/oneapi.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        intel-oneapi-compiler-dpcpp-cpp intel-ocloc \
-    && rm -rf /var/lib/apt/lists/* \
-    && echo "/opt/intel/oneapi/compiler/latest/lib" > /etc/ld.so.conf.d/oneapi-sycl.conf \
-    && ldconfig
+ENV VIRTUAL_ENV=/opt/flash-chord-venv \
+    PATH="/opt/flash-chord-venv/bin:${PATH}" \
+    UV_LINK_MODE=copy
 
-ENV VIRTUAL_ENV=/opt/venv \
-    PATH="/opt/venv/bin:${PATH}" \
-    PIP_NO_CACHE_DIR=1
-
-RUN python3.12 -m venv "${VIRTUAL_ENV}" \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3.12 -m venv "${VIRTUAL_ENV}" \
     && pip install --upgrade pip
 
 #####################################################################
@@ -77,18 +64,16 @@ COPY --from=warp_fork . /opt/warp-src
 
 # Same build as `mujoco_intel build` (--sycl --no-cuda). setvars.sh is sourced
 # only inside this RUN so its LD_LIBRARY_PATH does not leak into later layers.
-RUN bash -c 'set -eo pipefail; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    bash -c 'set -eo pipefail; source /opt/intel/oneapi/setvars.sh --force >/dev/null; \
     pip install numpy cmake ninja; \
     cd /opt/warp-src && python build_lib.py --sycl --no-cuda; \
     test -f /opt/warp-src/warp/bin/warp-sycl.so'
 
-# Put the fork on sys.path ahead of any PyPI warp-lang installed later.
-RUN python -c "import site, pathlib; pathlib.Path(site.getsitepackages()[0], 'zz_intel_warp_fork.pth').write_text('/opt/warp-src\n')"
-
 #####################################################################
 # deps: non-CUDA runtime and training dependencies
 #####################################################################
-FROM warp AS deps
+FROM base AS deps
 
 WORKDIR /opt/flash-chord-xpu
 COPY pyproject.xpu.toml ./pyproject.toml
@@ -97,7 +82,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     sed -i "/^dependencies = \[/a \    \"${TORCH_SPEC}\"," pyproject.toml \
     && uv sync --active --python /usr/bin/python3.12 --extra dev --no-install-project \
     && uv pip uninstall --python "${VIRTUAL_ENV}/bin/python" warp-lang \
-    && python -c "import warp as wp; assert wp.__file__.startswith('/opt/warp-src'), wp.__file__" \
     && python -c "import torch; from rsl_rl.runners import OnPolicyRunner; assert '+xpu' in torch.__version__"
 
 #####################################################################
@@ -106,9 +90,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #####################################################################
 FROM deps AS dev
 
+COPY --from=warp /opt/warp-src /opt/warp-src
+RUN python -c "import site, pathlib; pathlib.Path(site.getsitepackages()[0], 'zz_intel_warp_fork.pth').write_text('/opt/warp-src\n')" \
+    && python -c "import warp as wp; assert wp.__file__.startswith('/opt/warp-src'), wp.__file__"
+
 WORKDIR /workspace
 COPY . /workspace
-RUN uv pip install --python "${VIRTUAL_ENV}/bin/python" --no-deps -e /workspace \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python "${VIRTUAL_ENV}/bin/python" --no-deps -e /workspace \
     && python -c "import hydra, omegaconf; assert hydra.__version__ == '1.3.2'"
-ENV PYTHONPATH=/workspace/src
+ENV PYTHONPATH=/workspace/src \
+    WARP_SYCL_COMPILER=/opt/intel/oneapi/compiler/latest/bin/icpx
+RUN python -c "from warp._src.build import get_sycl_compiler; print(get_sycl_compiler())"
 CMD ["bash"]

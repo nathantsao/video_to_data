@@ -104,6 +104,37 @@ class Fixture(unittest.TestCase):
         self.assertFalse(any("nvidia-smi" in command.argv for command in doctor.commands))
         self.assertTrue(any("xpu-smi" in command.argv for command in doctor.commands))
 
+    def test_xpu_setup_and_doctor_prepare_flash_chord(self) -> None:
+        config = update_stage_config(
+            self.make_ready_config("xpu-flash-chord"), "runtime", {},
+            runtime={"backend": "xpu", "image_version": "custom"},
+        )
+        flash_root = config_module.REPO_ROOT / "robotic_grounding/flash_chord"
+        for skip_reconstruction in (False, True):
+            with self.subTest(skip_reconstruction=skip_reconstruction):
+                commands = [
+                    command
+                    for stage in setup_stages(config, skip_reconstruction=skip_reconstruction)
+                    for command in stage.commands
+                    if command.label == "build the FlashCHORD XPU image"
+                ]
+                self.assertEqual(len(commands), 1)
+                self.assertEqual(commands[0].argv, (
+                    "bash", str(flash_root / "docker/run.sh"), "build", "custom",
+                ))
+                self.assertEqual(commands[0].cwd, flash_root)
+                self.assertEqual(commands[0].env["FLASH_CHORD_BACKEND"], "xpu")
+        self.assertTrue(any(
+            command.argv == ("docker", "image", "inspect", "flash_chord-xpu:custom")
+            for command in doctor_stages(config)[0].commands
+        ))
+        cuda = self.make_ready_config("cuda-flash-chord")
+        self.assertFalse(any(
+            "flash_chord" in " ".join(command.argv)
+            for stage in (*setup_stages(cuda), *doctor_stages(cuda))
+            for command in stage.commands
+        ))
+
     def test_xpu_setup_proxy_build_args(self) -> None:
         config = update_stage_config(
             self.make_ready_config("xpu-proxy"), "runtime", {},

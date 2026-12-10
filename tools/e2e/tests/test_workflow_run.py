@@ -94,6 +94,50 @@ fi
             text=True,
         )
 
+    def test_flash_chord_build_forwards_proxy_names(self) -> None:
+        names = (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        )
+        settings = (
+            {},
+            {name: "" for name in names},
+            {name: f"proxy-value-{name}" for name in names},
+            {"HTTPS_PROXY": "proxy-secret", "HTTP_PROXY": ""},
+        )
+        for backend in ("cuda", "xpu"):
+            for proxies in settings:
+                with self.subTest(backend=backend, proxies=tuple(proxies)):
+                    environment = os.environ.copy()
+                    for name in names:
+                        environment.pop(name, None)
+                    environment.update(proxies)
+                    environment.update({
+                        "PATH": f"{self.fake_bin}:{environment['PATH']}",
+                        "FLASH_CHORD_BACKEND": backend,
+                        "WARP_SRC": str(self.root),
+                        "FAKE_DOCKER_LOG": str(self.log),
+                    })
+                    self.log.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(REPO_ROOT / "robotic_grounding/flash_chord/docker/run.sh"), "build"],
+                        env=environment, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    arguments = self.log.read_text().split()
+                    build_args = [
+                        arguments[index + 1]
+                        for index, argument in enumerate(arguments)
+                        if argument == "--build-arg"
+                    ]
+                    expected = [name for name in names if proxies.get(name)]
+                    if backend == "cuda":
+                        expected.extend(("CUDA_TAG=13.0.2-devel-ubuntu24.04", "UV_TAG=0.11.21"))
+                    self.assertEqual(build_args, expected)
+                    for value in proxies.values():
+                        if value:
+                            self.assertNotIn(value, self.log.read_text() + result.stdout + result.stderr)
+
     def test_matching_mounts_reuse_running_container(self) -> None:
         result = self.run_e2e("reuse")
         self.assertEqual(result.returncode, 0, result.stderr)

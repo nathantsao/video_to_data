@@ -119,18 +119,26 @@ is_running() {
 case "${CMD}" in
     build)
         echo "Building ${IMAGE_NAME}"
+        PROXY_BUILD_ARGS=()
+        for proxy_name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+            if [[ -n "${!proxy_name:-}" ]]; then
+                PROXY_BUILD_ARGS+=(--build-arg "${proxy_name}")
+            fi
+        done
         if [[ "${BACKEND}" == "xpu" ]]; then
             WARP_SRC="${WARP_SRC:-${REPO_ROOT}/../../thirdparty/warp}"
             if [[ ! -d "${WARP_SRC}" ]]; then
                 git clone --branch intel-1.18 https://github.com/nathantsao/warp.git "${WARP_SRC}"
             fi
             DOCKER_BUILDKIT=1 docker build \
+                "${PROXY_BUILD_ARGS[@]}" \
                 -f "${REPO_ROOT}/docker/Dockerfile.xpu" \
                 --build-context "warp_fork=${WARP_SRC}" \
                 -t "${IMAGE_NAME}" \
                 "${REPO_ROOT}"
         else
             DOCKER_BUILDKIT=1 docker build \
+                "${PROXY_BUILD_ARGS[@]}" \
                 -f "${REPO_ROOT}/docker/Dockerfile" \
                 --build-arg "CUDA_TAG=${CUDA_TAG}" \
                 --build-arg "UV_TAG=${UV_TAG}" \
