@@ -176,6 +176,9 @@ def apply_object_control(model, state, control, command, scale, params=None, tar
             target_map = target_map_for(model, command.world_count)
         else:
             target_map = _empty_target_map(command.world_count, state.body_q.device)
+    velocity_targets = getattr(control, "joint_target_qd", None)
+    if velocity_targets is None:
+        velocity_targets = control.joint_target_vel
     wp.launch(
         _object_control,
         dim=max(object_count, articulation_count),
@@ -211,5 +214,5 @@ def apply_object_control(model, state, control, command, scale, params=None, tar
             p.gravity,
             p.mass_normalized_gains,
         ],
-        outputs=[state.body_f, control_target_array(control), control.joint_target_vel],
+        outputs=[state.body_f, control_target_array(control), velocity_targets],
     )

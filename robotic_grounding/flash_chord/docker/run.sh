@@ -130,10 +130,15 @@ case "${CMD}" in
             if [[ ! -d "${WARP_SRC}" ]]; then
                 git clone --branch intel-1.18 https://github.com/nathantsao/warp.git "${WARP_SRC}"
             fi
+            MUJOCO_WARP_SRC="${MUJOCO_WARP_SRC:-${REPO_ROOT}/../../thirdparty/mujoco_warp}"
+            if [[ ! -d "${MUJOCO_WARP_SRC}" ]]; then
+                git clone --branch intel-3.17 https://github.com/nathantsao/mujoco_warp.git "${MUJOCO_WARP_SRC}"
+            fi
             DOCKER_BUILDKIT=1 docker build \
                 "${PROXY_BUILD_ARGS[@]}" \
                 -f "${REPO_ROOT}/docker/Dockerfile.xpu" \
                 --build-context "warp_fork=${WARP_SRC}" \
+                --build-context "mujoco_warp_fork=${MUJOCO_WARP_SRC}" \
                 -t "${IMAGE_NAME}" \
                 "${REPO_ROOT}"
         else

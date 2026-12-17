@@ -268,12 +268,13 @@ def _apply_scene_physics_parity(
         if int(builder.shape_flags[shape]) & collide:
             builder.shape_material_mu[shape] = float(contact_friction)
 
-    damping = builder.custom_attributes.get("mujoco:dof_passive_damping")
+    legacy_damping = builder.custom_attributes.get("mujoco:dof_passive_damping")
+    damping = legacy_damping.values if legacy_damping is not None else getattr(builder, "joint_damping", None)
     if damping is None:
         raise ValueError("scene physics parity requires the MuJoCo passive-damping attribute")
     for binding in objects:
         for dof_id in binding.root.free_dof_ids:
-            damping.values[dof_id] = float(object_free_joint_damping)
+            damping[dof_id] = float(object_free_joint_damping)
 
 
 def _sample_object_scales(

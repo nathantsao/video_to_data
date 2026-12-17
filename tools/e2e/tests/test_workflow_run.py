@@ -116,6 +116,7 @@ fi
                         "PATH": f"{self.fake_bin}:{environment['PATH']}",
                         "FLASH_CHORD_BACKEND": backend,
                         "WARP_SRC": str(self.root),
+                        "MUJOCO_WARP_SRC": str(self.run_root),
                         "FAKE_DOCKER_LOG": str(self.log),
                     })
                     self.log.unlink(missing_ok=True)
@@ -131,8 +132,16 @@ fi
                         if argument == "--build-arg"
                     ]
                     expected = [name for name in names if proxies.get(name)]
+                    contexts = [
+                        arguments[index + 1]
+                        for index, argument in enumerate(arguments)
+                        if argument == "--build-context"
+                    ]
                     if backend == "cuda":
                         expected.extend(("CUDA_TAG=13.0.2-devel-ubuntu24.04", "UV_TAG=0.11.21"))
+                        self.assertEqual(contexts, [])
+                    else:
+                        self.assertEqual(contexts, [f"warp_fork={self.root}", f"mujoco_warp_fork={self.run_root}"])
                     self.assertEqual(build_args, expected)
                     for value in proxies.values():
                         if value:
