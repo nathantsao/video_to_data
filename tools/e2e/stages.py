@@ -29,6 +29,7 @@ OPEN_LOOP_EVAL_BOOTSTRAP = (
     "logging.basicConfig(level=logging.INFO, force=True); "
     "runpy.run_path('gr00t/eval/open_loop_eval.py', run_name='__main__')"
 )
+XPU_VISUAL_ASSETS_DIR = "visual_assets"
 
 
 def _command(
@@ -63,6 +64,8 @@ def _container_command(
             prefix.extend(("--group-add", str(group_id)))
         if config.has_input("mano_dir"):
             prefix.extend(("-v", f"{config.input_path('mano_dir')}:/workspace/mano:ro"))
+        if config.has_input("rl_checkpoint"):
+            prefix.extend(("-v", f"{config.input_path('rl_checkpoint')}:{config.container_path('rl_checkpoint')}:ro"))
         prefix.extend((
             "--workdir", workdir, "--entrypoint", "/usr/bin/env",
             xpu_image or f"robotic-grounding-xpu:{config.runtime['image_version']}",
@@ -861,6 +864,27 @@ def _rollout_command(
 ) -> Command:
     workflow = config.workflow
     motion_rel = _motion_partition_relative(workflow, "vega_sharpa")
+    if config.runtime.get("backend", "cuda") == "xpu":
+        root = "/workspace/video_to_data/robotic_grounding"
+        flash_root = f"{root}/flash_chord"
+        noise = (
+            "reset_arm_noise_rad", "reset_finger_noise_rad", "reset_object_xy_noise_m", "reset_object_yaw_noise_rad",
+        )
+        return _container_command(
+            config,
+            (
+                *_container_env(config), f"PYTHONPATH={flash_root}/src:{root}",
+                "python", "-m", "groot_finetune.collect_pilot_xpu",
+                "--checkpoint", config.container_path("rl_checkpoint"),
+                "--motion-file", config.container_path("human_motion_data") / motion_rel / "data.parquet",
+                "--contract", config.container_path("embodiment_contract"),
+                "--export-dir", output, "--replace-export",
+                "--pilot-attempts", str(num_envs), "--collection-max-steps", str(workflow["collection_max_steps"]),
+                "--seed", str(seed),
+                *(item for key in noise for item in (f"--{key.replace('_', '-')}", str(workflow[key]))),
+            ),
+            label=label, workdir=flash_root, xpu_image=f"flash_chord-xpu:{config.runtime['image_version']}",
+        )
     return _container_command(
         config,
         (
@@ -978,8 +1002,22 @@ def collect_stages(
     selected_container = config.container_path("selected")
     recording_container = config.container_path("recording")
     container_env = _container_env(config)
-    plan_command = _container_command(
-        config,
+    xpu = config.runtime.get("backend", "cuda") == "xpu"
+
+    def collect_command(argv: Iterable[str | Path], *, label: str) -> Command:
+        if not xpu:
+            return _container_command(config, argv, label=label)
+        root = "/workspace/video_to_data/robotic_grounding"
+        flash_root = f"{root}/flash_chord"
+        return _container_command(
+            config,
+            ("env", f"PYTHONPATH={flash_root}/src:{root}:{root}/source/robotic_grounding", *argv),
+            label=label,
+            workdir=flash_root,
+            xpu_image=f"flash_chord-xpu:{config.runtime['image_version']}",
+        )
+
+    plan_command = collect_command(
         (
             "python",
             "-m",
@@ -1028,9 +1066,24 @@ def collect_stages(
             "--replace",
         )
     )
-    replay_command = _container_command(
-        config,
-        (
+    replay_inputs = (selected_host, processed_host)
+    if xpu:
+        replay_inputs += (config.input_path("rl_checkpoint"), config.run_root / XPU_VISUAL_ASSETS_DIR)
+        replay_args = (
+            *container_env,
+            "python", "-m", "groot_finetune.replay_record_xpu",
+            "--checkpoint", config.container_path("rl_checkpoint"),
+            "--export-dir", selected_container,
+            "--motion-file", config.container_path("human_motion_data") / motion_rel / "data.parquet",
+            "--contract", config.container_path("embodiment_contract"),
+            "--task-profile", config.container_path("task_profile"),
+            "--num-envs", str(render_envs or workflow["render_envs"]),
+            "--num-demos", str(target),
+            "--record-output", recording_container / "data.h5", "--replace-output",
+            "--visual-assets", config.container_path("run_root") / XPU_VISUAL_ASSETS_DIR,
+        )
+    else:
+        replay_args = (
             *container_env,
             "python",
             "scripts/rsl_rl/replay_record.py",
@@ -1052,11 +1105,9 @@ def collect_stages(
             "--record_output",
             recording_container,
             "--verify",
-        ),
-        label="replay selected episodes with cameras",
-    )
-    audit_command = _container_command(
-        config,
+        )
+    replay_command = collect_command(replay_args, label="replay selected episodes with cameras")
+    audit_command = collect_command(
         (
             "python",
             "-m",
@@ -1096,9 +1147,7 @@ def collect_stages(
         Stage(
             "collect.select",
             (
-                _container_command(
-                    config, selector_args, label="select exact successful episodes"
-                ),
+                collect_command(selector_args, label="select exact successful episodes"),
             ),
             inputs=tuple(sources_host),
             outputs=(selected_host / "manifest.json",),
@@ -1107,9 +1156,10 @@ def collect_stages(
         Stage(
             "collect.replay",
             (replay_command,),
-            inputs=(selected_host, processed_host),
+            inputs=replay_inputs,
             outputs=(recording_host / "data.h5",),
-            description="create marker-free semantic recordings with fixed per-demo visuals",
+            description="create marker-free randomized Filament recordings" if xpu
+            else "create marker-free semantic recordings with fixed per-demo visuals",
         ),
         Stage(
             "collect.audit",

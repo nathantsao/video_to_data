@@ -36,7 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libze-dev libhwloc15 \
         python3.12 python3.12-venv python3.12-dev \
         libglvnd0 libgl1 libglx0 libegl1 libgles2 libopengl0 \
-        libglu1-mesa libosmesa6 libglfw3 \
+        libglu1-mesa libosmesa6 libglfw3 libvulkan1 mesa-vulkan-drivers \
         libx11-6 libxext6 libxrender1 libxi6 libxrandr2 libxcursor1 \
         libxinerama1 libxfixes3 libxxf86vm1 libxkbcommon0 libxcb1 \
         fontconfig libfreetype6 xvfb \

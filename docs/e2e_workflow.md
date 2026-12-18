@@ -301,6 +301,53 @@ episode count, one uniform horizon for every state/action/camera stream, and mat
 contract and task-profile hashes. This timeout-only result is source eligibility, not evidence of
 closed-loop manipulation success.
 
+### Collect on XPU
+
+Use an active XPU run, a FlashCHORD XPU checkpoint, and a current `flash_chord-xpu`
+image with `h5py`, the Vulkan loader, and the Intel Mesa Vulkan driver. The container
+needs access to `/dev/dri`.
+
+From the repository root, prepare the assets once on a networked machine with a
+compatible Filament `cmgen` executable. Set `RUN_ROOT` to the active XPU run root:
+
+```bash
+RUN_ROOT=/path/to/active-xpu-run
+PYTHONPATH="$PWD/robotic_grounding:$PWD/robotic_grounding/source/robotic_grounding${PYTHONPATH:+:$PYTHONPATH}" \
+python -m groot_finetune.tools.prepare_visual_assets_xpu \
+  --cmgen /path/to/cmgen --output "$RUN_ROOT/visual_assets"
+```
+
+The bundle contains 11 prefiltered HDR maps, 24 distinct base-color textures, and an
+`asset_manifest.json` with source URLs and SHA-256 checksums. Collect uses the local
+bundle; it does not download assets during replay.
+
+```bash
+./run_e2e.sh collect --rl-checkpoint "${RL_CHECKPOINT}" \
+  --pilot-attempts 32 --render-envs 1 --collection-max-steps 600
+```
+
+XPU uses the same pilot, selection, and semantic audit workflow, with FlashCHORD
+for source rollouts and Filament for randomized camera replay. The audit checks
+the dataset contract, not visual equivalence to Isaac Lab. Exposure, color
+temperature, background appearance, and texture projection remain renderer-specific.
+
+#### Troubleshoot XPU Collection
+
+Normal E2E collect does not require these standalone commands. To isolate a failed
+stage, use `python -m groot_finetune.collect_pilot_xpu --help` for camera-free rollout
+or `python -m groot_finetune.replay_record_xpu --help` to record an existing selected
+export without advancing physics. Run them from the FlashCHORD root in the XPU
+container with the run root mounted at `/workspace/e2e`. Add FlashCHORD's `src`
+directory to the two `PYTHONPATH` entries above, using their container paths.
+
+- `--fixed-light` isolates replay with classic MuJoCo and headless EGL.
+- `--environment-map /path/to/sky_ibl.ktx` tests a single HDR in Filament. Convert it
+  with `cmgen --format=ktx --size=256 --deploy=/path/to/ibl /path/to/sky.hdr` and use
+  the generated `*_ibl.ktx`, not `*_skybox.ktx`.
+- `--visual-assets /workspace/e2e/visual_assets` uses the same randomized replay as
+  E2E collect. Pass the selected export with `--export-dir` and a new HDF5 path with
+  `--record-output`. Use `--num-envs 1` to isolate replay to one visual slot.
+
 ## Fine-tune and run the open-loop gate
 
 This workflow fine-tunes GR00T for the Vega/Dexmate Sharpa task using joint positions. Each state

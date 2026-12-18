@@ -4,31 +4,35 @@
 
 import os
 
-from .apply_scene_config import (
-    apply_scene_commands,
-    apply_scene_config,
-    apply_scene_contact_sensors,
-    apply_scene_objects,
-    apply_scene_robot,
-)
-from .scene_config import (
-    ArticulatedObjectConfig,
-    ObjectConfig,
-    SceneConfig,
-    discover_motion_files,
-)
+from .. import _HAS_ISAAC_TASKS
 
 SCENE_CONFIG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "config"))
 
-__all__ = [
-    "ArticulatedObjectConfig",
-    "ObjectConfig",
-    "SceneConfig",
-    "apply_scene_commands",
-    "apply_scene_config",
-    "apply_scene_contact_sensors",
-    "apply_scene_objects",
-    "apply_scene_robot",
-    "discover_motion_files",
-    "SCENE_CONFIG_DIR",
-]
+__all__ = ["SCENE_CONFIG_DIR"]
+
+if _HAS_ISAAC_TASKS:
+    from .apply_scene_config import (
+        apply_scene_commands,
+        apply_scene_config,
+        apply_scene_contact_sensors,
+        apply_scene_objects,
+        apply_scene_robot,
+    )
+    from .scene_config import (
+        ArticulatedObjectConfig,
+        ObjectConfig,
+        SceneConfig,
+        discover_motion_files,
+    )
+
+    __all__ += [
+        "ArticulatedObjectConfig",
+        "ObjectConfig",
+        "SceneConfig",
+        "apply_scene_commands",
+        "apply_scene_config",
+        "apply_scene_contact_sensors",
+        "apply_scene_objects",
+        "apply_scene_robot",
+        "discover_motion_files",
+    ]

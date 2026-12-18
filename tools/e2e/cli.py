@@ -27,6 +27,7 @@ from .runner import (
     reconcile_interrupted_stages,
 )
 from .stages import (
+    XPU_VISUAL_ASSETS_DIR,
     collect_stages,
     doctor_stages,
     evaluate_stages,
@@ -404,6 +405,14 @@ def _run_collect(args: argparse.Namespace, config: E2EConfig) -> None:
             "sequence ID is not configured; run retarget with --sequence-id"
         )
     checkpoint = _input_value(args, config, stage, "rl_checkpoint")
+    if config.runtime.get("backend", "cuda") == "xpu" and not args.dry_run:
+        visual_assets = config.run_root / XPU_VISUAL_ASSETS_DIR
+        if not (visual_assets / "asset_manifest.json").is_file():
+            raise ConfigError(
+                f"XPU collect requires prepared visual assets at {visual_assets}; "
+                "run python -m groot_finetune.tools.prepare_visual_assets_xpu "
+                f"--cmgen /path/to/cmgen --output '{visual_assets}'"
+            )
     target = int(_stage_value(args, config, stage, "target_successes", default=10))
     pilot_attempts = int(
         _stage_value(args, config, stage, "pilot_attempts", default=32)
@@ -583,13 +592,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             config = _configure(
                 args, config, "runtime", {}, runtime={"backend": args.backend}
             )
-        if config.runtime.get("backend", "cuda") == "xpu" and args.command in {
-            "collect", "finetune", "evaluate"
-        }:
-            raise ConfigError(
-                f"{args.command} is not supported by the E2E XPU backend; "
-                "the released workflow requires NVIDIA Isaac Lab/GR00T runtimes"
-            )
+        if config.runtime.get("backend", "cuda") == "xpu":
+            if args.command in {"finetune", "evaluate"}:
+                raise ConfigError(
+                    f"{args.command} is not supported by the E2E XPU backend; "
+                    "the released workflow requires NVIDIA Isaac Lab/GR00T runtimes"
+                )
         if args.command == "status":
             _status(config, as_json=args.as_json)
         elif args.command == "setup":

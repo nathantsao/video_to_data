@@ -155,7 +155,7 @@ class Fixture(unittest.TestCase):
                 "--max-iterations", "1", "--num-envs", "1",
             ]), 0)
         self.assertIn("scripts/train_rl.py", output.getvalue())
-        for stage in ("collect", "finetune", "evaluate"):
+        for stage in ("finetune", "evaluate"):
             with self.subTest(stage=stage), redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(cli.main(["--config", str(config.path), stage]), 2)
                 self.assertIn("not supported", errors.getvalue())
@@ -1419,10 +1419,48 @@ Path(args.save_plot_path).write_bytes(b'plot')
         selection_command = collect_stages(config)[2].commands[0].argv
         self.assertIn("--replace", selection_command)
 
+    def test_xpu_collection_rollouts_share_native_exporter(self) -> None:
+        config = update_stage_config(self.make_ready_config(), "runtime", {}, runtime={"backend": "xpu"})
+        pilot = pilot_collection_stage(config).commands[0].argv
+        rollout = collect_stages(config)[1].commands[0].argv
+        for command, seed in ((pilot, "41"), (rollout, "42")):
+            self.assertIn("groot_finetune.collect_pilot_xpu", command)
+            self.assertEqual(command[command.index("--seed") + 1], seed)
+            self.assertIn("--replace-export", command)
+            self.assertIn("--reset-object-yaw-noise-rad", command)
+            self.assertIn(f"{config.input_path('rl_checkpoint')}:{config.container_path('rl_checkpoint')}:ro", command)
+
     def test_collection_plan_does_not_fingerprint_the_mutable_config(self) -> None:
         config = self.make_ready_config()
         plan = collect_stages(config)[0]
         self.assertEqual(plan.inputs, ())
+
+    def test_xpu_collect_stages_use_native_replay_and_shared_audit(self) -> None:
+        config = update_stage_config(self.make_ready_config(), "runtime", {}, runtime={"backend": "xpu"})
+        stages = collect_stages(config, render_envs=2)
+        for stage in stages:
+            self.assertIn(f"flash_chord-xpu:{config.runtime['image_version']}", stage.commands[0].argv)
+        replay = stages[3]
+        command = replay.commands[0].argv
+        self.assertIn("groot_finetune.replay_record_xpu", command)
+        self.assertEqual(command[command.index("--num-envs") + 1], "2")
+        self.assertEqual(command[command.index("--visual-assets") + 1], "/workspace/e2e/visual_assets")
+        self.assertEqual(command[command.index("--record-output") + 1], "/workspace/e2e/recording/data.h5")
+        self.assertIn("--replace-output", command)
+        self.assertIn(config.run_root / "visual_assets", replay.inputs)
+        self.assertIn("groot_finetune.tools.audit_groot_run", stages[4].commands[0].argv)
+
+    def test_xpu_collect_dry_run_and_visual_assets_preflight(self) -> None:
+        config = update_stage_config(self.make_ready_config(), "runtime", {}, runtime={"backend": "xpu"})
+        args = ["collect", "--config", str(config.path)]
+        output = io.StringIO()
+        error = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            self.assertEqual(cli.main([*args, "--dry-run", "--measured-success-rate", "0.5",
+                                       "--expected-frames", "518"]), 0, error.getvalue())
+            self.assertEqual(cli.main(args), 2)
+        self.assertIn("groot_finetune.replay_record_xpu", output.getvalue())
+        self.assertIn(str(config.run_root / "visual_assets"), error.getvalue())
 
     def test_cli_dry_run_constructs_each_stage_without_artifacts(self) -> None:
         config = self.make_ready_config()
